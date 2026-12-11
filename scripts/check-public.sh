@@ -59,6 +59,18 @@ if [ -f scripts/.private-terms ]; then
   done < scripts/.private-terms
 fi
 
+# Your GitHub handle is public once the repo is on GitHub (it's in the URL), so it
+# may appear (e.g. in LICENSE) even when it matches your Mac username.
+handle="$(git remote get-url origin 2>/dev/null | sed -n 's#.*github\.com[:/]\([^/]*\)/.*#\1#p')"
+if [ -n "$handle" ]; then
+  kept=()
+  for t in "${terms[@]+"${terms[@]}"}"; do
+    v="${t#*|}"
+    [ "$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$handle" | tr '[:upper:]' '[:lower:]')" ] || kept+=("$t")
+  done
+  terms=("${kept[@]+"${kept[@]}"}")
+fi
+
 say "Checking for ${#terms[@]} personal terms (username, name, computer, Tailscale, token, your list)…"
 
 # --- Files that would be published -------------------------------------------
