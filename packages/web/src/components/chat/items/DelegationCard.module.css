@@ -1,0 +1,157 @@
+.card {
+  --tone: var(--accent);
+  --tone-soft: var(--accent-soft);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--tone);
+  background: var(--surface);
+  border-radius: var(--radius-m);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.card[data-status='awaiting_input'] {
+  --tone: var(--warn);
+  --tone-soft: var(--warn-soft);
+}
+
+.card[data-status='error'] {
+  --tone: var(--danger);
+  --tone-soft: var(--danger-soft);
+}
+
+.card[data-status='cancelled'] {
+  --tone: var(--text-3);
+  --tone-soft: var(--surface-2);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chip {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--tone);
+  background: var(--tone-soft);
+  padding: 2px 6px;
+  border-radius: 4px;
+  flex: none;
+}
+
+.worker {
+  font-weight: 700;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tone);
+  flex: none;
+}
+
+.card[data-status='running'] .status::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--tone);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.task summary {
+  cursor: pointer;
+  list-style: none;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.task summary::-webkit-details-marker {
+  display: none;
+}
+
+.task[open] summary {
+  display: none;
+}
+
+.task p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.files li {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  border-radius: 6px;
+  padding: 2px 8px;
+  overflow-wrap: anywhere;
+}
+
+.result {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+  border-left: 2px solid var(--border);
+  padding-left: 8px;
+  white-space: pre-wrap;
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.meta {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.open {
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 13px;
+  padding: 6px 0;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card[data-status='running'] .status::before {
+    animation: none;
+  }
+}

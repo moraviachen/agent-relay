@@ -1,0 +1,38 @@
+.block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.caption {
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.file {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.code {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  background: var(--surface-2);
+  border-radius: var(--radius-s);
+  padding: 8px 10px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.removed {
+  color: var(--danger);
+}
+
+.added {
+  color: var(--ok);
+}

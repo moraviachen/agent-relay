@@ -1,0 +1,21 @@
+# Dependencies and builds
+node_modules/
+dist/
+coverage/
+
+# Local settings and secrets: never commit
+.env
+.env.*
+!.env.example
+scripts/.private-terms
+*.pem
+*.key
+
+# Relay's own data lives in ~/.agent-relay, but just in case
+.agent-relay/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+*.log

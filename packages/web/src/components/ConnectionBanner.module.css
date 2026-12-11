@@ -1,0 +1,9 @@
+.banner {
+  margin: 0 12px 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 13px;
+  font-weight: 600;
+}

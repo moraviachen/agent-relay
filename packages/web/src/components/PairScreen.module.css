@@ -1,0 +1,70 @@
+.screen {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: calc(24px + var(--safe-top)) 20px calc(24px + var(--safe-bottom));
+}
+
+.card {
+  width: min(420px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  padding: 28px 24px;
+  box-shadow: var(--shadow);
+}
+
+.card h1 {
+  font-size: 22px;
+  margin: 16px 0 8px;
+}
+
+.card p {
+  color: var(--text-2);
+  margin: 0 0 16px;
+}
+
+.card form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.input {
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  background: var(--bg);
+  font-family: var(--mono);
+}
+
+.error {
+  color: var(--danger) !important;
+  font-weight: 600;
+}
+
+.scan {
+  width: 100%;
+}
+
+.divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 18px 0 12px;
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+.divider::before,
+.divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.input[aria-invalid] {
+  border-color: var(--danger);
+}

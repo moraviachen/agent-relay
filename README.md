@@ -1,0 +1,200 @@
+# Agent Relay
+
+Drive coding agents on your home Mac from your phone or work laptop.
+Agents run **on your Mac**, with your files, tools and logins. Your other devices
+get a web UI where you can send instructions, watch progress, and **approve or
+deny** commands and edits.
+
+```
+Phone / laptop ──HTTPS (Tailscale)──▶ Mac: Agent Relay server ──stdin/stdout──▶ claude -p (stream-json)
+      ▲                                     │
+      └──── live updates (SSE) ◀────────────┘
+```
+
+## Quick start (on the Mac)
+
+Requires Node 20+, and the [Claude Code CLI](https://code.claude.com) logged in.
+
+```bash
+npm install
+npm start            # builds the UI, starts the server on 127.0.0.1:8765
+```
+
+Open the link it prints (`http://127.0.0.1:8765/#token=…`). Choose **Mock agent**
+to try the UI without using tokens; send a message containing "run" to see an
+approval card.
+
+### Reach it from anywhere (Tailscale)
+
+1. Install Tailscale on the Mac and your phone, signed in with the same **personal** account (free plan).
+2. On the Mac: `tailscale serve --bg 8765`
+   This publishes the server privately at `https://<your-mac>.<tailnet>.ts.net`, with
+   only your devices able to connect. Don't use `tailscale funnel` or router port-forwarding.
+3. `npm run pair` prints a QR code. Scan it with your phone, then **Share → Add to Home Screen**.
+   Open Relay from the home screen and tap **Scan QR code** to pair it too: on iPhone, home-screen
+   apps keep their own storage, separate from Safari. (Pasting the pairing link also works.)
+   If the terminal QR code won't scan, `npm run pair -- --open` shows a large one in your browser,
+   and `npm run pair -- --copy` copies the link so you can paste it on your iPhone (Universal Clipboard).
+
+The server only listens on `127.0.0.1`; Tailscale Serve is the only way in from outside.
+
+### Keep it running
+
+`npm start` only runs while its Terminal window is open. To run Agent Relay in the background,
+starting at login and restarting if it crashes:
+
+```bash
+npm run service -- install     # builds the UI, then starts the background service
+npm run service -- status
+npm run service -- logs        # follow ~/.agent-relay/server.log
+npm run service -- restart     # after changing code: npm run build first
+npm run service -- uninstall
+```
+
+Also plug the Mac in and turn on **System Settings → Battery → Options → Prevent automatic sleeping
+when the display is off**. `tailscale serve --bg` and `brew services` (Ollama) already survive restarts.
+
+## Configuration
+
+`~/.agent-relay/config.json` is created on first run (permissions `600`):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `port` | `8765` | Server port (loopback only) |
+| `token` | random | Bearer token. Rotate with `npm run pair -- --rotate` |
+| `defaultWorkdir` | `~` | Folder new sessions start in |
+| `allowedWorkdirs` | `[~]` | Sessions can only run inside these folders. **Narrow this**, e.g. `["~/Code"]` |
+| `agents` | Claude + Local | Agent profiles (see below) |
+| `delegation` | `claude-code` → `local` | Which profile may delegate, to which worker, and how long one tool call waits (`waitSeconds`) |
+
+### Agent profiles
+
+Each entry in `agents` is one way to run Claude Code, shown as a choice under **New session**:
+
+```jsonc
+{
+  "id": "local",                       // stored with sessions; don't rename once used
+  "label": "Local · gpt-oss:20b",
+  "command": "claude",
+  "model": "gpt-oss:20b",              // --model
+  "permissionMode": "acceptEdits",     // default | acceptEdits | plan
+  "disallowedTools": ["Bash", "WebFetch", "WebSearch"],
+  "env": { "ANTHROPIC_BASE_URL": "http://localhost:11434", "ANTHROPIC_AUTH_TOKEN": "ollama", "ANTHROPIC_API_KEY": "" },
+  "ollamaUrl": "http://localhost:11434" // availability check: Ollama up + model pulled
+}
+```
+
+To switch local models, change `model` and `label` (and `ollama pull` it). The `env` only applies to that
+profile's sessions, so `claude` in your Terminal keeps using Anthropic.
+
+Sessions are saved in `~/.agent-relay/sessions/` and resume (`claude --resume`) after a restart.
+
+## Delegating to a local model
+
+Tick **Delegate routine work to Local** when starting a Claude session. Claude then gets three
+tools from the relay (over MCP, pre-approved): `delegate_to_local`, `check_worker`, `cancel_worker`.
+
+1. Claude decides a task is routine, writes a self-contained brief and calls `delegate_to_local`.
+2. The relay starts a **worker session** on the local profile in the same folder. It can read and
+   edit files but not run commands. You can open it from the card or the session list (indented).
+3. Tool calls wait at most `waitSeconds`, then say "still running", so Claude polls with
+   `check_worker`. No MCP timeout can cut a slow local model off.
+4. Claude gets the worker's file changes and summary, reviews them, runs the tests itself, and
+   fixes small issues or sends feedback to the same worker (`worker_id`).
+
+The chat header shows tokens used by Claude vs. the local model for the session and its workers.
+When the policy delegates too much or too little, edit `delegationPolicy()` in
+`packages/server/src/delegation/policy.ts`.
+
+Each orchestrator session gets its own MCP URL (`/mcp/<session id>`) and secret. The main pairing
+token doesn't work there, and the MCP secret doesn't work on `/api`.
+
+## Development
+
+```bash
+npm run dev          # server (tsx watch) + Vite on http://localhost:5173
+npm test             # server + web unit tests
+npm run typecheck
+```
+
+In dev, open `http://localhost:5173/#token=<token from config.json>`.
+
+## Architecture
+
+```
+packages/
+  protocol/   Shared TypeScript types: sessions, transcript items, events, API bodies
+  server/     Fastify server: auth, sessions, agent backends, SSE
+  web/        React + Vite PWA
+```
+
+**Principle: the server owns all state.** Clients render `SessionSummary` and
+`TranscriptItem`s, ask for changes through REST, and receive every change as an
+idempotent upsert on one SSE stream. Any number of devices stay in sync, and a
+reconnecting client just refetches.
+
+### Server (`packages/server/src`)
+
+| Path | Role |
+| --- | --- |
+| `backends/types.ts` | The `AgentBackend` contract: instructions in, `BackendEvent`s out |
+| `backends/claude/` | Runs `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` for each profile. `translator.ts` is the pure protocol mapping (unit tested); `ollama.ts` checks local models |
+| `delegation/` | `DelegationService` (worker sessions, results, cards) and `policy.ts` (tool names + the instructions appended to Claude's system prompt) |
+| `http/routes/mcp.ts` | Minimal MCP server (Streamable HTTP, JSON responses) exposing the delegation tools |
+| `backends/mock/` | Fake agent for UI work |
+| `sessions/Session.ts` | One conversation: turns backend events into transcript items + status; restarts the agent with `--resume` when needed |
+| `sessions/SessionManager.ts` | Create/list/delete, workdir allow-list, debounced persistence, broadcasting |
+| `sessions/SessionStore.ts` | Persistence interface (JSON files by default) |
+| `http/` | Routes, bearer-token auth (constant-time), SSE |
+
+**REST API** (all need `Authorization: Bearer <token>`):
+
+```
+GET    /api/info | /api/backends | /api/sessions | /api/sessions/:id
+POST   /api/sessions                      { backend, workdir?, title?, prompt? }
+POST   /api/sessions/:id/messages         { text }
+POST   /api/sessions/:id/approvals/:item  { decision: "allow" | "deny", message? }   409 if no longer pending
+POST   /api/sessions/:id/interrupt | /stop
+DELETE /api/sessions/:id
+GET    /api/events                         SSE: session.upsert | session.removed | item.upsert
+```
+
+### Web (`packages/web/src`)
+
+| Path | Role |
+| --- | --- |
+| `api/client.ts`, `api/eventStream.ts` | Typed REST client; fetch-based SSE with reconnect (also on tab wake) |
+| `state/reducer.ts` | Pure reducer mirroring server state (unit tested) |
+| `state/RelayProvider.tsx`, `state/hooks.ts` | Context + `useSessions`, `useSession`, `useSelectedSession` |
+| `components/chat/items/` | **One renderer per transcript item kind**, registered in `items/index.ts` |
+| `components/chat/ApprovalCard.tsx` | Pending approvals, pinned above the composer |
+| `components/chat/ToolInputPreview.tsx` | Readable previews for Bash, Edit (diff), Write, else JSON |
+| `styles/global.css` | Design tokens (light + dark); components use CSS modules |
+
+## Extending it
+
+**Add an agent (Codex, Copilot CLI, a local model).** Create `backends/<name>/` with
+a class implementing `AgentBackend`, emit `BackendEvent`s, register it in
+`backends/registry.ts`. The UI picks it up from `/api/backends` automatically.
+
+**Add a new kind of transcript item** (e.g. a plan, an image, a question with choices):
+1. Add the type to the `TranscriptItem` union in `packages/protocol`.
+2. Emit it from `Session.ts`.
+3. Add a renderer in `web/src/components/chat/items/` and register it in `items/index.ts`.
+   TypeScript errors until all three are done.
+
+**Ideas for next steps**
+- Show a real `git diff` per delegation round, with one-tap revert
+- Push notifications for approvals (Web Push; works for home-screen web apps on iOS 16.4+)
+- "Always allow this command in this session" scopes
+- Answering Claude's `AskUserQuestion` prompts (currently refused)
+- Image/file attachments, a real diff viewer, session search
+- A native iOS client: it can reuse the exact same API
+
+## Security notes
+
+- Anyone with the token can run commands on your Mac. Treat the pairing link like a password; rotate it if a device is lost.
+- The token travels in the URL **fragment** (`#token=`), which browsers never send to servers or log.
+- Approvals are never retried automatically; an answer to a stale request gets a 409.
+- Agent output is rendered as Markdown with remote images disabled and links opened with `noopener`.
+- Don't route work you're not allowed to put on a personal machine through this.

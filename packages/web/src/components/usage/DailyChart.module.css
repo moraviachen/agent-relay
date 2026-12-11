@@ -1,0 +1,212 @@
+/* Series colours validated with the dataviz checks (CVD + contrast) on both surfaces. */
+.chart {
+  --series-remote: #6d3fc0;
+  --series-local: #00a387;
+  --grid: color-mix(in srgb, var(--text-3) 25%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .chart {
+    --series-remote: #9887ef;
+    --series-local: #00a888;
+  }
+}
+
+.legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  gap: 16px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  vertical-align: -1px;
+}
+
+.swatch[data-series='remote'] {
+  background: var(--series-remote);
+}
+
+.swatch[data-series='local'] {
+  background: var(--series-local);
+}
+
+.plot {
+  display: grid;
+  grid-template-columns: 40px 1fr;
+  padding-top: 8px;
+}
+
+.axis {
+  position: relative;
+  height: 160px;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.axis span {
+  position: absolute;
+  right: 8px;
+  transform: translateY(50%);
+}
+
+.area {
+  position: relative;
+  min-width: 0;
+}
+
+.gridline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--grid);
+  pointer-events: none;
+}
+
+.columns {
+  position: relative;
+  height: 160px;
+  display: flex;
+  border-bottom: 1px solid var(--border);
+}
+
+.column {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  transition: opacity 120ms;
+}
+
+.area[data-hovering] .column:not([data-active]) {
+  opacity: 0.45;
+}
+
+.column:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
+/* Thin bars, 4px rounded top anchored to the baseline, 2px surface gap between segments. */
+.stack {
+  width: min(56%, 14px);
+  height: 100%;
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+}
+
+.remote,
+.local {
+  display: block;
+  width: 100%;
+  min-height: 2px;
+  flex: none;
+}
+
+.remote {
+  background: var(--series-remote);
+}
+
+.local {
+  background: var(--series-local);
+}
+
+/* Only the top segment of each bar gets the rounded data end. */
+.stack > :last-child {
+  border-radius: 4px 4px 0 0;
+}
+
+.ticks {
+  display: flex;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.ticks span {
+  flex: 1;
+  text-align: center;
+}
+
+.ticks span[data-today] {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.readout {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 13px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.readout strong {
+  color: var(--text);
+}
+
+.table summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.table table {
+  width: 100%;
+  margin-top: 8px;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.table th,
+.table td {
+  text-align: right;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.table th:first-child {
+  text-align: left;
+  font-weight: 600;
+}
+
+.table thead th {
+  color: var(--text-3);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .column {
+    transition: none;
+  }
+}

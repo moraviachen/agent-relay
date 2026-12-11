@@ -1,0 +1,35 @@
+{
+  "name": "agent-relay",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Drive coding agents on your home Mac from your phone or work laptop.",
+  "type": "module",
+  "workspaces": [
+    "packages/protocol",
+    "packages/server",
+    "packages/web"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c blue,magenta \"npm --prefix packages/server run dev\" \"npm --prefix packages/web run dev\"",
+    "build": "npm --prefix packages/web run build",
+    "start": "node scripts/check-env.cjs && npm run build && npm --prefix packages/server start",
+    "pair": "npm --prefix packages/server run pair",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "preinstall": "node scripts/check-env.cjs",
+    "service": "bash scripts/service.sh",
+    "check:public": "bash scripts/check-public.sh"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0",
+    "typescript": "^5.6.3"
+  },
+  "engines": {
+    "node": ">=20",
+    "npm": ">=8"
+  },
+  "dependencies": {
+    "@supabase/ssr": "^0.12.7",
+    "@supabase/supabase-js": "^2.119.2"
+  }
+}
