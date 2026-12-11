@@ -27,9 +27,5 @@
   "engines": {
     "node": ">=20",
     "npm": ">=8"
-  },
-  "dependencies": {
-    "@supabase/ssr": "^0.12.7",
-    "@supabase/supabase-js": "^2.119.2"
   }
 }
