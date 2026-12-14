@@ -1,0 +1,22 @@
+{
+  "name": "@relay/relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "v2 cloud relay: jobs, orchestration and the daemon hub (work in progress).",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@relay/protocol": "*",
+    "fastify": "^5.12.8",
+    "tsx": "^4.19.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.9.0",
+    "vitest": "^5.1.2"
+  }
+}

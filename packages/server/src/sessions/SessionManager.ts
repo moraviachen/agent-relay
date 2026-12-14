@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { SessionSummary } from '@relay/protocol';
 import type { BackendRegistry } from '../backends/registry.js';
-import type { DelegationAccess, RateLimitInfo } from '../backends/types.js';
+import type { DelegationAccess, RateLimitInfo } from '@relay/agents';
 import type { EventHub } from '../events/EventHub.js';
 import { Session, type SessionCallbacks } from './Session.js';
 import type { SessionStore } from './SessionStore.js';

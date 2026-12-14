@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { probeClaudeUsage } from '../src/backends/claude/usageProbe.js';
+import { probeClaudeUsage } from '@relay/agents';
 import { defaultAgents } from '../src/config.js';
 import { LimitsService } from '../src/usage/LimitsService.js';
 import { localDate, UsageLedger } from '../src/usage/UsageLedger.js';

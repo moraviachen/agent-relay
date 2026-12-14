@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ApprovalItem, SessionDetail } from '@relay/protocol';
 import { BackendRegistry } from '../src/backends/registry.js';
-import { MockBackend } from '../src/backends/mock/MockBackend.js';
+import { MockBackend } from '@relay/agents';
 import { EventHub } from '../src/events/EventHub.js';
 import { buildApp } from '../src/http/app.js';
 import { matchesRule, ruleFor, simpleProgram } from '../src/sessions/autoAllow.js';

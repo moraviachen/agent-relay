@@ -1,8 +1,6 @@
 import type { BackendInfo } from '@relay/protocol';
 import type { RelayConfig } from '../config.js';
-import { ClaudeCodeBackend } from './claude/ClaudeCodeBackend.js';
-import { MockBackend } from './mock/MockBackend.js';
-import type { AgentBackend } from './types.js';
+import { ClaudeCodeBackend, MockBackend, type AgentBackend } from '@relay/agents';
 
 export interface DelegationPair {
   orchestrator: string;

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RelayEnvelope, SessionDetail } from '@relay/protocol';
 import { BackendRegistry } from '../src/backends/registry.js';
-import { MockBackend } from '../src/backends/mock/MockBackend.js';
+import { MockBackend } from '@relay/agents';
 import { EventHub } from '../src/events/EventHub.js';
 import { buildApp } from '../src/http/app.js';
 import { SessionManager } from '../src/sessions/SessionManager.js';

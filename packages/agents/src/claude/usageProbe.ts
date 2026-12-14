@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
-import type { AgentProfile } from '../../config.js';
-import { augmentedPath, resolveCommand } from '../../util/commandExists.js';
+import type { AgentProfile } from '../profile.js';
+import { augmentedPath, resolveCommand } from '../util/commandExists.js';
 
 interface WindowData {
   utilization: number | null;

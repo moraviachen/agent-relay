@@ -2,11 +2,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { ApprovalDecision } from '@relay/protocol';
-import type { AgentProfile } from '../../config.js';
+import type { AgentProfile } from '../profile.js';
 import type { AgentBackend, AgentProcess, BackendEvent, BackendStartOptions, DelegationAccess } from '../types.js';
-import { augmentedPath, resolveCommand } from '../../util/commandExists.js';
+import { augmentedPath, resolveCommand } from '../util/commandExists.js';
 import { checkOllamaModel } from './ollama.js';
-import { delegationPolicy, DELEGATION_TOOL_NAMES } from '../../delegation/policy.js';
 import { ClaudeStreamTranslator, type ClaudeLine } from './translator.js';
 
 /**
@@ -75,17 +74,17 @@ export function buildArgs(profile: AgentProfile, options: BackendStartOptions): 
   ];
 }
 
-/** Gives the agent the relay's MCP tools, pre-approved, plus instructions on when to use them. */
+/** Gives the agent an MCP server's tools, pre-approved, plus instructions on when to use them. */
 function delegationArgs(access: DelegationAccess): string[] {
   const mcpConfig = {
     mcpServers: {
-      relay: { type: 'http', url: access.mcpUrl, headers: { Authorization: `Bearer ${access.secret}` } },
+      [access.serverName]: { type: 'http', url: access.mcpUrl, headers: { Authorization: `Bearer ${access.secret}` } },
     },
   };
   return [
     '--mcp-config', JSON.stringify(mcpConfig),
-    '--allowedTools', DELEGATION_TOOL_NAMES.join(','),
-    '--append-system-prompt', delegationPolicy(access.workerLabel),
+    '--allowedTools', access.allowedTools.join(','),
+    '--append-system-prompt', access.systemPrompt,
   ];
 }
 

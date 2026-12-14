@@ -6,7 +6,10 @@
   "type": "module",
   "workspaces": [
     "packages/protocol",
+    "packages/agents",
     "packages/server",
+    "packages/relay",
+    "packages/daemon",
     "packages/web"
   ],
   "scripts": {
@@ -14,6 +17,8 @@
     "build": "npm --prefix packages/web run build",
     "start": "node scripts/check-env.cjs && npm run build && npm --prefix packages/server start",
     "pair": "npm --prefix packages/server run pair",
+    "relay:dev": "npm --prefix packages/relay run dev",
+    "daemon": "npm --prefix packages/daemon start",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "preinstall": "node scripts/check-env.cjs",

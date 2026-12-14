@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@fastify/static": "^11.0.0",
+    "@relay/agents": "*",
     "@relay/protocol": "*",
     "fastify": "^5.12.8",
     "qrcode-terminal": "^0.12.0",

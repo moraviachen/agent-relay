@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import type { DelegationItem, DelegationStatus, SessionSummary } from '@relay/protocol';
 import { isAuthorized } from '../auth.js';
 import type { BackendRegistry } from '../backends/registry.js';
-import type { DelegationAccess } from '../backends/types.js';
+import type { DelegationAccess } from '@relay/agents';
+import { delegationPolicy, DELEGATION_TOOL_NAMES, MCP_SERVER_NAME } from './policy.js';
 import type { Session, TurnOutcome } from '../sessions/Session.js';
 import { HttpError, type SessionManager } from '../sessions/SessionManager.js';
 import { truncate } from '../sessions/toolSummary.js';
@@ -55,7 +56,13 @@ export class DelegationService {
       secret = randomBytes(24).toString('base64url');
       this.secrets.set(session.id, secret);
     }
-    return { mcpUrl: `${this.options.baseUrl()}/mcp/${session.id}`, secret, workerLabel: worker.label };
+    return {
+      mcpUrl: `${this.options.baseUrl()}/mcp/${session.id}`,
+      secret,
+      serverName: MCP_SERVER_NAME,
+      allowedTools: DELEGATION_TOOL_NAMES,
+      systemPrompt: delegationPolicy(worker.label),
+    };
   }
 
   authorize(sessionId: string, header: string | undefined): boolean {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { ClaudeStreamTranslator } from '../src/backends/claude/translator.js';
-import type { BackendEvent } from '../src/backends/types.js';
+import { ClaudeStreamTranslator } from '../src/claude/translator.js';
+import type { BackendEvent } from '../src/types.js';
 
 function setup() {
   const events: BackendEvent[] = [];

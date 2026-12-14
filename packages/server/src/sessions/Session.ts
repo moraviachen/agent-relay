@@ -10,7 +10,7 @@ import type {
   ToolCallItem,
   TranscriptItem,
 } from '@relay/protocol';
-import type { AgentBackend, AgentProcess, BackendEvent, DelegationAccess, RateLimitInfo } from '../backends/types.js';
+import type { AgentBackend, AgentProcess, BackendEvent, DelegationAccess, RateLimitInfo } from '@relay/agents';
 import { isDelegationToolName } from '../delegation/policy.js';
 import { matchesRule, ruleFor, sameRule } from './autoAllow.js';
 import { summarizeTool, truncate } from './toolSummary.js';

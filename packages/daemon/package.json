@@ -1,0 +1,19 @@
+{
+  "name": "@relay/daemon",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "v2 Mac daemon: dials out to the relay and runs agent steps (work in progress).",
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@relay/agents": "*",
+    "@relay/protocol": "*",
+    "tsx": "^4.19.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.9.0"
+  }
+}

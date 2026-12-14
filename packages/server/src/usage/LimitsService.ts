@@ -1,6 +1,6 @@
 import type { LimitStatus, PlanLimits, PlanLimitWindow } from '@relay/protocol';
-import type { ClaudeUsageReply } from '../backends/claude/usageProbe.js';
-import type { RateLimitInfo } from '../backends/types.js';
+import type { ClaudeUsageReply } from '@relay/agents';
+import type { RateLimitInfo } from '@relay/agents';
 
 const LABELS: Record<string, string> = {
   five_hour: '5-hour session',

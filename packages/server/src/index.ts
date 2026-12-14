@@ -2,7 +2,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BackendRegistry } from './backends/registry.js';
 import { join } from 'node:path';
-import { probeClaudeUsage } from './backends/claude/usageProbe.js';
+import { probeClaudeUsage } from '@relay/agents';
 import { loadConfig, relayHome, sessionsDir } from './config.js';
 import { LimitsService } from './usage/LimitsService.js';
 import { UsageLedger } from './usage/UsageLedger.js';

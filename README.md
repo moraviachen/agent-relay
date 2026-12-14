@@ -113,7 +113,7 @@ token doesn't work there, and the MCP secret doesn't work on `/api`.
 
 ```bash
 npm run dev          # server (tsx watch) + Vite on http://localhost:5173
-npm test             # server + web unit tests
+npm test             # unit tests in every package
 npm run typecheck
 ```
 
@@ -124,9 +124,18 @@ In dev, open `http://localhost:5173/#token=<token from config.json>`.
 ```
 packages/
   protocol/   Shared TypeScript types: sessions, transcript items, events, API bodies
-  server/     Fastify server: auth, sessions, agent backends, SSE
+              (v1), plus zod schemas for the v2 relay ⇄ daemon protocol (`@relay/protocol/v2`)
+  agents/     Agent backends: runs Claude Code on Claude or a local Ollama model and
+              turns its output into events. Shared by the server and the v2 daemon
+  server/     v1 Fastify server on the Mac: auth, sessions, delegation, SSE
   web/        React + Vite PWA
+  relay/      v2 cloud relay (work in progress): jobs, orchestration, daemon hub
+  daemon/     v2 Mac daemon (work in progress): dials out to the relay, runs agent steps
 ```
+
+v2 moves orchestration to a small cloud server while all agent work stays on the
+Mac. It is being built in milestones; v1 keeps working unchanged until v2 is
+deployed.
 
 **Principle: the server owns all state.** Clients render `SessionSummary` and
 `TranscriptItem`s, ask for changes through REST, and receive every change as an
@@ -137,11 +146,9 @@ reconnecting client just refetches.
 
 | Path | Role |
 | --- | --- |
-| `backends/types.ts` | The `AgentBackend` contract: instructions in, `BackendEvent`s out |
-| `backends/claude/` | Runs `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` for each profile. `translator.ts` is the pure protocol mapping (unit tested); `ollama.ts` checks local models |
+| `backends/registry.ts` | Builds one backend per configured agent profile (backends live in `packages/agents`) |
 | `delegation/` | `DelegationService` (worker sessions, results, cards) and `policy.ts` (tool names + the instructions appended to Claude's system prompt) |
 | `http/routes/mcp.ts` | Minimal MCP server (Streamable HTTP, JSON responses) exposing the delegation tools |
-| `backends/mock/` | Fake agent for UI work |
 | `sessions/Session.ts` | One conversation: turns backend events into transcript items + status; restarts the agent with `--resume` when needed |
 | `sessions/SessionManager.ts` | Create/list/delete, workdir allow-list, debounced persistence, broadcasting |
 | `sessions/SessionStore.ts` | Persistence interface (JSON files by default) |
@@ -158,6 +165,15 @@ POST   /api/sessions/:id/interrupt | /stop
 DELETE /api/sessions/:id
 GET    /api/events                         SSE: session.upsert | session.removed | item.upsert
 ```
+
+### Agents (`packages/agents/src`)
+
+| Path | Role |
+| --- | --- |
+| `types.ts` | The `AgentBackend` contract: instructions in, `BackendEvent`s out |
+| `profile.ts` | `AgentProfile` and the default Claude and local profiles |
+| `claude/` | Runs `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` for each profile. `translator.ts` is the pure protocol mapping (unit tested); `ollama.ts` checks local models; `usageProbe.ts` reads plan limits |
+| `mock/` | Fake agent for UI work and tests |
 
 ### Web (`packages/web/src`)
 

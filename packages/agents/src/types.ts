@@ -22,7 +22,7 @@ export interface BackendStartOptions {
   workdir: string;
   /** Backend-native id from a previous `ready` event, to continue a conversation. */
   resumeId?: string;
-  /** Give the agent the relay's delegation tools. Only if `supportsDelegation`. */
+  /** Give the agent an MCP server's tools (v1: the relay's delegation tools). Only if `supportsDelegation`. */
   delegation?: DelegationAccess;
 }
 
@@ -31,7 +31,12 @@ export interface DelegationAccess {
   mcpUrl: string;
   /** Per-session secret for that endpoint (not the main relay token). */
   secret: string;
-  workerLabel: string;
+  /** Name the MCP server is registered under; its tools appear as mcp__<serverName>__<tool>. */
+  serverName: string;
+  /** Tools from that server the agent may use without asking. */
+  allowedTools: string[];
+  /** Appended to the agent's system prompt (when to use the tools). */
+  systemPrompt: string;
 }
 
 /** A running agent conversation. */
