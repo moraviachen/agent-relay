@@ -13,6 +13,8 @@ scripts/.private-terms
 
 # Relay's own data lives in ~/.agent-relay, but just in case
 .agent-relay/
+# v2 relay's local database and dev token (npm run relay:dev)
+.relay-data/
 
 # OS / editor
 .DS_Store

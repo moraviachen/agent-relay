@@ -1,0 +1,28 @@
+import { CreateJobBody, CreateProjectBody, ListJobsQuery } from '@relay/protocol/v2';
+import type { FastifyInstance } from 'fastify';
+import type { RelayStore } from '../../store/RelayStore.js';
+import { HttpError, parse } from '../errors.js';
+
+export function registerJobRoutes(app: FastifyInstance, store: RelayStore): void {
+  app.get('/api/projects', async () => store.listProjects());
+
+  app.post('/api/projects', async (request, reply) => {
+    const project = store.createProject(parse(CreateProjectBody, request.body));
+    return reply.status(201).send(project);
+  });
+
+  app.get('/api/jobs', async (request) => store.listJobs(parse(ListJobsQuery, request.query)));
+
+  app.post('/api/jobs', async (request, reply) => {
+    const job = store.createJob(parse(CreateJobBody, request.body), 'user');
+    return reply.status(201).send(job);
+  });
+
+  app.get<{ Params: { id: string } }>('/api/jobs/:id', async (request) => {
+    const job = store.getJob(request.params.id);
+    if (!job) throw new HttpError(404, 'not_found', `no job ${request.params.id}`);
+    return job;
+  });
+
+  app.post<{ Params: { id: string } }>('/api/jobs/:id/cancel', async (request) => store.cancelJob(request.params.id, 'user'));
+}

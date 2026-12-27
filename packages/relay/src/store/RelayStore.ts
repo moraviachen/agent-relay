@@ -1,0 +1,526 @@
+/**
+ * All reads and writes of relay state. Every change runs in one transaction:
+ * the state machine decides, the store applies the decision, and each changed
+ * job or step is appended to `events`. Listeners hear about events only after
+ * the transaction commits, so nobody sees a change that was rolled back.
+ */
+import type {
+  CreateJobBody,
+  CreateProjectBody,
+  JobDetail,
+  JobState,
+  JobView,
+  ProjectView,
+  RelayEventV2,
+  StepKind,
+  StepState,
+  StepView,
+} from '@relay/protocol/v2';
+import { transaction, type Db } from '../db/database.js';
+import { createJob, decide, MAX_ATTEMPTS, type Command, type JobInput, type JobSnapshot } from '../orchestrator/machine.js';
+import { ulid } from '../ulid.js';
+
+export type StoreErrorCode = 'not_found' | 'conflict' | 'stale_attempt';
+
+export class StoreError extends Error {
+  constructor(
+    readonly code: StoreErrorCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export interface StoreOptions {
+  now?: () => number;
+}
+
+type Listener = (event: RelayEventV2) => void;
+
+interface ProjectRow {
+  id: string;
+  device_id: string | null;
+  name: string;
+  path: string;
+  created_at: number;
+}
+
+interface JobRow {
+  id: string;
+  project_id: string;
+  prompt: string;
+  state: JobState;
+  paused_from: JobState | null;
+  rework_count: number;
+  plan: string | null;
+  task_index: number;
+  error: string | null;
+  version: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface StepRow {
+  id: string;
+  job_id: string;
+  seq: number;
+  kind: StepKind;
+  state: StepState;
+  attempt: number;
+  max_attempts: number;
+  lease_device_id: string | null;
+  lease_expires_at: number | null;
+  input: string;
+  output: string | null;
+  error: string | null;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+}
+
+const OPEN_STEP_STATES = "('queued','leased','running')";
+
+export class RelayStore {
+  private readonly listeners = new Set<Listener>();
+  /** Events written by the current transaction, published after it commits. */
+  private pending: RelayEventV2[] = [];
+
+  constructor(
+    private readonly db: Db,
+    private readonly options: StoreOptions = {},
+  ) {}
+
+  /** Hear about every committed event. Returns an unsubscribe function. */
+  subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  // -------------------------------------------------------------------------
+  // Projects
+  // -------------------------------------------------------------------------
+
+  createProject(body: CreateProjectBody): ProjectView {
+    const row = this.db
+      .prepare('INSERT INTO projects (id, name, path, created_at) VALUES (?, ?, ?, ?) RETURNING *')
+      .get(ulid(this.now()), body.name, body.path, this.now()) as unknown as ProjectRow;
+    return projectView(row);
+  }
+
+  listProjects(): ProjectView[] {
+    return (this.db.prepare('SELECT * FROM projects ORDER BY created_at').all() as unknown as ProjectRow[]).map(projectView);
+  }
+
+  // -------------------------------------------------------------------------
+  // Jobs
+  // -------------------------------------------------------------------------
+
+  createJob(body: CreateJobBody, actor: string): JobDetail {
+    return this.write(() => {
+      if (!this.db.prepare('SELECT 1 FROM projects WHERE id = ?').get(body.projectId)) {
+        throw new StoreError('not_found', `no project ${body.projectId}`);
+      }
+      const { next, commands } = createJob(body.prompt);
+      const now = this.now();
+      const row = this.db
+        .prepare(
+          `INSERT INTO jobs (id, project_id, prompt, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?) RETURNING *`,
+        )
+        .get(ulid(now), body.projectId, body.prompt, next.state, now, now) as unknown as JobRow;
+      this.emitJob(row, actor);
+      for (const command of commands) this.run(command, row.id, actor, undefined);
+      return this.detail(row.id);
+    });
+  }
+
+  getJob(id: string): JobDetail | undefined {
+    return this.jobRow(id) ? this.detail(id) : undefined;
+  }
+
+  listJobs(filter: { state?: JobState; limit: number }): JobView[] {
+    const rows = filter.state
+      ? this.db.prepare('SELECT * FROM jobs WHERE state = ? ORDER BY created_at DESC LIMIT ?').all(filter.state, filter.limit)
+      : this.db.prepare('SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?').all(filter.limit);
+    return (rows as unknown as JobRow[]).map(jobView);
+  }
+
+  cancelJob(id: string, actor: string): JobDetail {
+    return this.write(() => {
+      this.apply(this.requireJob(id), { type: 'cancel' }, actor);
+      return this.detail(id);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Steps: the worker side. Every call after a claim must quote the attempt
+  // the claim returned; once a lease expires and the step is claimed again,
+  // anything still arriving for the old attempt is rejected (fencing).
+  // -------------------------------------------------------------------------
+
+  /** Hands the oldest queued step to a device with a lease. */
+  claimStep(deviceId: string, leaseMs: number): StepView | undefined {
+    return this.write(() => {
+      const now = this.now();
+      const row = this.db
+        .prepare(
+          `UPDATE steps
+              SET state = 'leased', attempt = attempt + 1, lease_device_id = ?, lease_expires_at = ?, error = NULL
+            WHERE id = (
+              SELECT s.id FROM steps s JOIN jobs j ON j.id = s.job_id
+               WHERE s.state = 'queued'
+                 AND j.state NOT IN ('needs_approval','done','failed','cancelled')
+               ORDER BY s.created_at, s.seq
+               LIMIT 1)
+            RETURNING *`,
+        )
+        .get(deviceId, now + leaseMs) as unknown as StepRow | undefined;
+      if (!row) return undefined;
+      this.emitStep(row, `device:${deviceId}`);
+      return stepView(row);
+    });
+  }
+
+  startStep(stepId: string, attempt: number, actor: string): StepView {
+    return this.write(() => {
+      const step = this.fencedStep(stepId, attempt);
+      if (step.state !== 'leased') throw new StoreError('conflict', `step is already ${step.state}`);
+      this.markRunning(step, actor);
+      return stepView(this.requireStep(stepId));
+    });
+  }
+
+  renewLease(stepId: string, attempt: number, leaseMs: number): StepView {
+    return this.write(() => {
+      this.fencedStep(stepId, attempt);
+      const row = this.db
+        .prepare('UPDATE steps SET lease_expires_at = ? WHERE id = ? RETURNING *')
+        .get(this.now() + leaseMs, stepId) as unknown as StepRow;
+      return stepView(row);
+    });
+  }
+
+  succeedStep(stepId: string, attempt: number, output: unknown, actor: string): JobDetail {
+    return this.write(() => {
+      let step = this.fencedStep(stepId, attempt);
+      if (step.state === 'leased') step = this.markRunning(step, actor);
+      const input: JobInput = {
+        type: 'step_succeeded',
+        kind: step.kind,
+        input: JSON.parse(step.input),
+        output,
+        attempt: step.attempt,
+        maxAttempts: step.max_attempts,
+      };
+      this.apply(this.requireJob(step.job_id), input, actor, step, (commands) => {
+        // An output the machine rejected is handled by retry_step / fail_step.
+        if (commands.some((c) => c.type === 'retry_step' || c.type === 'fail_step')) return;
+        this.finishStep(step, 'succeeded', { output, error: null }, actor);
+      });
+      return this.detail(step.job_id);
+    });
+  }
+
+  failStep(stepId: string, attempt: number, error: string, actor: string): JobDetail {
+    return this.write(() => {
+      const step = this.fencedStep(stepId, attempt);
+      this.failAttempt(step, error, actor);
+      return this.detail(step.job_id);
+    });
+  }
+
+  /** Treats every lease that has run out as a failed attempt. Returns how many expired. */
+  expireLeases(): number {
+    const expired = this.db
+      .prepare(`SELECT * FROM steps WHERE state IN ('leased','running') AND lease_expires_at <= ?`)
+      .all(this.now()) as unknown as StepRow[];
+    for (const step of expired) {
+      try {
+        this.write(() => this.failAttempt(step, 'lease expired', 'system'));
+      } catch (error) {
+        if (!(error instanceof StoreError)) throw error;
+        // The job can no longer take this step (should not happen): retire the step.
+        this.write(() => this.finishStep(step, 'failed', { output: null, error: `lease expired: ${error.message}` }, 'system'));
+      }
+    }
+    return expired.length;
+  }
+
+  // -------------------------------------------------------------------------
+  // Events
+  // -------------------------------------------------------------------------
+
+  eventsAfter(seq: number, limit = 500): RelayEventV2[] {
+    const rows = this.db
+      .prepare('SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?')
+      .all(seq, limit) as unknown as Array<{ seq: number; type: string; actor: string; payload: string; created_at: number }>;
+    return rows.map((row) => toEvent(row.seq, row.type, row.actor, row.created_at, JSON.parse(row.payload)));
+  }
+
+  // -------------------------------------------------------------------------
+  // Internals
+  // -------------------------------------------------------------------------
+
+  private now(): number {
+    return (this.options.now ?? Date.now)();
+  }
+
+  /** Runs `fn` in a transaction and publishes its events once committed. */
+  private write<T>(fn: () => T): T {
+    const outer = this.db.isTransaction;
+    try {
+      const result = transaction(this.db, fn);
+      if (!outer) this.flush();
+      return result;
+    } catch (error) {
+      if (!outer) this.pending = [];
+      throw error;
+    }
+  }
+
+  private flush(): void {
+    const events = this.pending;
+    this.pending = [];
+    for (const event of events) {
+      for (const listener of this.listeners) {
+        try {
+          listener(event);
+        } catch {
+          // One broken subscriber must not affect the others or the writer.
+        }
+      }
+    }
+  }
+
+  /** Asks the state machine, then saves the new job state and runs its commands. */
+  private apply(
+    job: JobRow,
+    input: JobInput,
+    actor: string,
+    step?: StepRow,
+    beforeCommands?: (commands: Command[]) => void,
+  ): void {
+    const decision = decide(snapshot(job), input);
+    if (!decision.ok) throw new StoreError('conflict', decision.reason);
+    beforeCommands?.(decision.commands);
+    this.saveJob(job, decision.next, actor);
+    for (const command of decision.commands) this.run(command, job.id, actor, step);
+  }
+
+  private run(command: Command, jobId: string, actor: string, step: StepRow | undefined): void {
+    const now = this.now();
+    switch (command.type) {
+      case 'enqueue_step': {
+        const { next } = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM steps WHERE job_id = ?').get(jobId) as {
+          next: number;
+        };
+        const row = this.db
+          .prepare(
+            `INSERT INTO steps (id, job_id, seq, kind, state, max_attempts, input, created_at)
+             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?) RETURNING *`,
+          )
+          .get(ulid(now), jobId, next, command.kind, MAX_ATTEMPTS, JSON.stringify(command.input), now) as unknown as StepRow;
+        this.emitStep(row, actor);
+        return;
+      }
+      case 'retry_step': {
+        if (!step) throw new Error('retry_step needs a step');
+        const row = this.db
+          .prepare(
+            `UPDATE steps SET state = 'queued', lease_device_id = NULL, lease_expires_at = NULL,
+                    started_at = NULL, output = NULL, error = ?
+              WHERE id = ? RETURNING *`,
+          )
+          .get(command.error, step.id) as unknown as StepRow;
+        this.emitStep(row, actor);
+        return;
+      }
+      case 'fail_step':
+        if (!step) throw new Error('fail_step needs a step');
+        this.finishStep(step, 'failed', { output: null, error: command.error }, actor);
+        return;
+      case 'cancel_open_steps': {
+        const rows = this.db
+          .prepare(
+            `UPDATE steps SET state = 'cancelled', lease_device_id = NULL, lease_expires_at = NULL, finished_at = ?
+              WHERE job_id = ? AND state IN ${OPEN_STEP_STATES} RETURNING *`,
+          )
+          .all(now, jobId) as unknown as StepRow[];
+        for (const row of rows) this.emitStep(row, actor);
+        return;
+      }
+    }
+  }
+
+  private failAttempt(step: StepRow, error: string, actor: string): void {
+    const input: JobInput = {
+      type: 'step_failed',
+      kind: step.kind,
+      error,
+      attempt: step.attempt,
+      maxAttempts: step.max_attempts,
+    };
+    this.apply(this.requireJob(step.job_id), input, actor, step);
+  }
+
+  private markRunning(step: StepRow, actor: string): StepRow {
+    this.apply(this.requireJob(step.job_id), { type: 'step_started', kind: step.kind }, actor, step);
+    const row = this.db
+      .prepare(`UPDATE steps SET state = 'running', started_at = ? WHERE id = ? RETURNING *`)
+      .get(this.now(), step.id) as unknown as StepRow;
+    this.emitStep(row, actor);
+    return row;
+  }
+
+  private finishStep(step: StepRow, state: 'succeeded' | 'failed', result: { output: unknown; error: string | null }, actor: string): void {
+    const row = this.db
+      .prepare(
+        `UPDATE steps SET state = ?, output = ?, error = ?, finished_at = ?, lease_device_id = NULL, lease_expires_at = NULL
+          WHERE id = ? RETURNING *`,
+      )
+      .get(
+        state,
+        result.output === null || result.output === undefined ? null : JSON.stringify(result.output),
+        result.error,
+        this.now(),
+        step.id,
+      ) as unknown as StepRow;
+    this.emitStep(row, actor);
+  }
+
+  private saveJob(job: JobRow, next: JobSnapshot, actor: string): void {
+    if (sameSnapshot(snapshot(job), next)) return;
+    const row = this.db
+      .prepare(
+        `UPDATE jobs SET state = ?, paused_from = ?, rework_count = ?, plan = ?, task_index = ?, error = ?,
+                version = version + 1, updated_at = ?
+          WHERE id = ? AND version = ? RETURNING *`,
+      )
+      .get(
+        next.state,
+        next.pausedFrom,
+        next.reworkCount,
+        next.plan ? JSON.stringify(next.plan) : null,
+        next.taskIndex,
+        next.error,
+        this.now(),
+        job.id,
+        job.version,
+      ) as unknown as JobRow | undefined;
+    if (!row) throw new StoreError('conflict', 'job changed while this request was running; try again');
+    this.emitJob(row, actor);
+  }
+
+  private fencedStep(stepId: string, attempt: number): StepRow {
+    const step = this.requireStep(stepId);
+    if (step.attempt !== attempt || (step.state !== 'leased' && step.state !== 'running')) {
+      throw new StoreError(
+        'stale_attempt',
+        `attempt ${attempt} is no longer current (step is ${step.state}, attempt ${step.attempt})`,
+      );
+    }
+    return step;
+  }
+
+  private jobRow(id: string): JobRow | undefined {
+    return this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(id) as unknown as JobRow | undefined;
+  }
+
+  private requireJob(id: string): JobRow {
+    const row = this.jobRow(id);
+    if (!row) throw new StoreError('not_found', `no job ${id}`);
+    return row;
+  }
+
+  private requireStep(id: string): StepRow {
+    const row = this.db.prepare('SELECT * FROM steps WHERE id = ?').get(id) as unknown as StepRow | undefined;
+    if (!row) throw new StoreError('not_found', `no step ${id}`);
+    return row;
+  }
+
+  private detail(jobId: string): JobDetail {
+    const steps = this.db.prepare('SELECT * FROM steps WHERE job_id = ? ORDER BY seq').all(jobId) as unknown as StepRow[];
+    return { ...jobView(this.requireJob(jobId)), steps: steps.map(stepView) };
+  }
+
+  private emitJob(row: JobRow, actor: string): void {
+    this.emit('job.upsert', actor, row.id, null, { job: jobView(row) });
+  }
+
+  private emitStep(row: StepRow, actor: string): void {
+    this.emit('step.upsert', actor, row.job_id, row.id, { step: stepView(row) });
+  }
+
+  private emit(type: RelayEventV2['type'], actor: string, jobId: string | null, stepId: string | null, payload: object): void {
+    const now = this.now();
+    const { seq } = this.db
+      .prepare('INSERT INTO events (job_id, step_id, type, actor, payload, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING seq')
+      .get(jobId, stepId, type, actor, JSON.stringify(payload), now) as { seq: number };
+    this.pending.push(toEvent(seq, type, actor, now, payload));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Row mapping
+// ---------------------------------------------------------------------------
+
+function snapshot(row: JobRow): JobSnapshot {
+  return {
+    state: row.state,
+    pausedFrom: row.paused_from,
+    reworkCount: row.rework_count,
+    plan: row.plan ? JSON.parse(row.plan) : null,
+    taskIndex: row.task_index,
+    error: row.error,
+    prompt: row.prompt,
+  };
+}
+
+function sameSnapshot(a: JobSnapshot, b: JobSnapshot): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function projectView(row: ProjectRow): ProjectView {
+  return { id: row.id, name: row.name, path: row.path, deviceId: row.device_id, createdAt: row.created_at };
+}
+
+function jobView(row: JobRow): JobView {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    prompt: row.prompt,
+    state: row.state,
+    pausedFrom: row.paused_from,
+    reworkCount: row.rework_count,
+    plan: row.plan ? JSON.parse(row.plan) : null,
+    taskIndex: row.task_index,
+    error: row.error,
+    version: row.version,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function stepView(row: StepRow): StepView {
+  return {
+    id: row.id,
+    jobId: row.job_id,
+    seq: row.seq,
+    kind: row.kind,
+    state: row.state,
+    attempt: row.attempt,
+    maxAttempts: row.max_attempts,
+    input: JSON.parse(row.input),
+    output: row.output === null ? null : JSON.parse(row.output),
+    error: row.error,
+    leaseDeviceId: row.lease_device_id,
+    leaseExpiresAt: row.lease_expires_at,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+  };
+}
+
+function toEvent(seq: number, type: string, actor: string, at: number, payload: Record<string, unknown> | object): RelayEventV2 {
+  return { seq, type, actor, at, ...payload } as RelayEventV2;
+}

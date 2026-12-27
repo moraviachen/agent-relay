@@ -119,6 +119,33 @@ npm run typecheck
 
 In dev, open `http://localhost:5173/#token=<token from config.json>`.
 
+### Trying the v2 relay (work in progress)
+
+The v2 relay runs on its own and doesn't touch v1. Until the Mac daemon exists,
+you can play the daemon's part with curl through the dev endpoints:
+
+```bash
+npm run relay:dev                     # http://127.0.0.1:8080, data in packages/relay/.relay-data/
+T=$(cat packages/relay/.relay-data/dev-token)
+curl -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+     -d '{"name":"demo","path":"~/Projects/demo"}' http://127.0.0.1:8080/api/projects
+curl -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+     -d '{"projectId":"<id from above>","prompt":"Add a README"}' http://127.0.0.1:8080/api/jobs
+curl -N -H "Authorization: Bearer $T" http://127.0.0.1:8080/api/events     # live event stream
+```
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /healthz` | Health check (no token) |
+| `GET/POST /api/projects` | List / add projects (a folder on the Mac) |
+| `GET /api/jobs?state=`, `POST /api/jobs` | List / create jobs; a new job is queued with its plan step |
+| `GET /api/jobs/:id`, `POST /api/jobs/:id/cancel` | One job with its steps / cancel it |
+| `GET /api/events` | Server-Sent Events; resume with `?after=<seq>` or `Last-Event-ID` |
+| `POST /api/dev/claim`, `/api/dev/steps/:id/start\|succeed\|fail`, `/api/dev/expire` | Act as a daemon (only with `RELAY_DEV_ENDPOINTS=1`, which `relay:dev` sets) |
+
+Results must quote the `attempt` from the claim; once a lease expires and the
+step is handed out again, the old attempt's results are rejected with 409.
+
 ## Architecture
 
 ```
@@ -129,7 +156,8 @@ packages/
               turns its output into events. Shared by the server and the v2 daemon
   server/     v1 Fastify server on the Mac: auth, sessions, delegation, SSE
   web/        React + Vite PWA
-  relay/      v2 cloud relay (work in progress): jobs, orchestration, daemon hub
+  relay/      v2 cloud relay (work in progress): SQLite store and migrations, the job
+              state machine (src/orchestrator/machine.ts), REST API and event stream
   daemon/     v2 Mac daemon (work in progress): dials out to the relay, runs agent steps
 ```
 
