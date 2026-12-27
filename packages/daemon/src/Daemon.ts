@@ -1,0 +1,244 @@
+/**
+ * The Mac side of the relay connection.
+ *
+ * It dials out (the Mac opens no ports), proves who it is by signing the
+ * relay's challenge, runs the steps it is assigned, and reports back. Every
+ * report sits in an outbox until the relay acknowledges it, and is resent
+ * after a reconnect; the relay ignores repeats. Heartbeats list what it is
+ * working on, which keeps those leases alive across short network drops.
+ */
+import { EventEmitter } from 'node:events';
+import {
+  CLOSE,
+  DAEMON_PROTOCOL_VERSION,
+  DAEMON_SIGNATURE_PREFIX,
+  ServerMessage,
+  ulid,
+  type AssignedStep,
+  type DaemonMessage,
+  type RunningStep,
+  type StepResult,
+} from '@relay/protocol/v2';
+import WebSocket from 'ws';
+import { signMessage } from './keys.js';
+import type { StepRunner } from './runners/types.js';
+
+export interface DaemonOptions {
+  relayUrl: string;
+  deviceId: string;
+  privateKey: string;
+  runner: StepRunner;
+  /** Steps run at once. */
+  slots?: number;
+  minBackoffMs?: number;
+  maxBackoffMs?: number;
+  log?: (message: string) => void;
+}
+
+type Report = Extract<DaemonMessage, { type: 'step_started' | 'step_result' }>;
+
+/** Close codes after which retrying can't help. */
+const FATAL = new Set<number>([CLOSE.unauthorized, CLOSE.versionMismatch, CLOSE.replaced]);
+
+export class Daemon extends EventEmitter {
+  private socket: WebSocket | undefined;
+  private ready = false;
+  private stopped = true;
+  private failures = 0;
+  private heartbeatMs = 20_000;
+  private heartbeatTimer: NodeJS.Timeout | undefined;
+  private reconnectTimer: NodeJS.Timeout | undefined;
+  /** Reports not yet acknowledged, in the order they were made. */
+  private readonly outbox = new Map<string, Report>();
+  private readonly running = new Map<string, { attempt: number; controller: AbortController }>();
+  /** `stepId:attempt` already taken, so a repeated assignment is ignored. */
+  private readonly taken = new Set<string>();
+
+  constructor(private readonly options: DaemonOptions) {
+    super();
+  }
+
+  get connected(): boolean {
+    return this.ready;
+  }
+
+  start(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.connect();
+  }
+
+  /** Disconnects for good. Running steps are abandoned; their leases expire. */
+  stop(): void {
+    this.stopped = true;
+    clearTimeout(this.reconnectTimer);
+    this.socket?.close(1000, 'daemon stopping');
+    for (const { controller } of this.running.values()) controller.abort();
+  }
+
+  /** Tests: like a crash. The socket dies, nothing is reported, nothing reconnects. */
+  kill(): void {
+    this.stopped = true;
+    clearTimeout(this.reconnectTimer);
+    this.socket?.terminate();
+    this.outbox.clear();
+  }
+
+  /** Tests: like a network drop. The socket dies, but work and the outbox are kept. */
+  dropConnection(): void {
+    this.socket?.terminate();
+  }
+
+  // --- Connection ---------------------------------------------------------------
+
+  private connect(): void {
+    const url = `${this.options.relayUrl.replace(/^http/, 'ws').replace(/\/+$/, '')}/daemon`;
+    const socket = new WebSocket(url);
+    this.socket = socket;
+    socket.on('message', (data) => this.receive(socket, String(data)));
+    socket.on('error', (error) => this.log(`connection error: ${error.message}`));
+    socket.on('close', (code, reason) => this.closed(socket, code, String(reason)));
+  }
+
+  private closed(socket: WebSocket, code: number, reason: string): void {
+    if (socket !== this.socket) return;
+    this.ready = false;
+    clearInterval(this.heartbeatTimer);
+    this.emit('disconnected', code, reason);
+    if (this.stopped) return;
+    if (FATAL.has(code)) {
+      this.log(`relay closed the connection: ${reason || code}. Not retrying.`);
+      this.stopped = true;
+      this.emit('fatal', code, reason);
+      return;
+    }
+    const min = this.options.minBackoffMs ?? 1000;
+    const max = this.options.maxBackoffMs ?? 60_000;
+    const delay = Math.min(max, min * 2 ** this.failures) * (0.5 + Math.random() / 2);
+    this.failures++;
+    this.reconnectTimer = setTimeout(() => this.connect(), delay);
+  }
+
+  private receive(socket: WebSocket, raw: string): void {
+    let parsed;
+    try {
+      parsed = ServerMessage.safeParse(JSON.parse(raw));
+    } catch {
+      return this.log('relay sent something that is not JSON');
+    }
+    if (!parsed.success) return this.log(`relay sent an unknown message: ${parsed.error.issues[0]?.message}`);
+    const message = parsed.data;
+    switch (message.type) {
+      case 'challenge':
+        return this.sendNow(socket, 'hello', {
+          deviceId: this.options.deviceId,
+          protocol: DAEMON_PROTOCOL_VERSION,
+          signature: signMessage(this.options.privateKey, DAEMON_SIGNATURE_PREFIX + message.payload.nonce),
+          slots: this.options.slots ?? 1,
+          running: this.runningSteps(),
+        });
+      case 'welcome':
+        this.ready = true;
+        this.failures = 0;
+        this.heartbeatMs = message.payload.heartbeatMs;
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = setInterval(() => this.sendNow(socket, 'heartbeat', { running: this.runningSteps() }), this.heartbeatMs);
+        for (const report of this.outbox.values()) this.transmit(report);
+        this.emit('ready');
+        return;
+      case 'assign_step':
+        return this.assigned(message.payload);
+      case 'cancel_step':
+        return this.cancelled(message.payload);
+      case 'ack':
+        return this.acknowledged(message.payload);
+    }
+  }
+
+  // --- Work -------------------------------------------------------------------------
+
+  private assigned(step: AssignedStep): void {
+    const key = `${step.stepId}:${step.attempt}`;
+    if (this.taken.has(key)) return;
+    this.remember(key);
+    this.running.get(step.stepId)?.controller.abort(); // an older attempt of the same step
+    const controller = new AbortController();
+    this.running.set(step.stepId, { attempt: step.attempt, controller });
+    this.emit('assigned', step);
+    this.report('step_started', { stepId: step.stepId, attempt: step.attempt });
+
+    const done = (payload: StepResult) => {
+      if (this.running.get(step.stepId)?.controller === controller) this.running.delete(step.stepId);
+      if (!controller.signal.aborted) this.report('step_result', payload);
+      this.emit('finished', step);
+    };
+    this.options.runner.run(step, controller.signal).then(
+      (output) => done({ stepId: step.stepId, attempt: step.attempt, outcome: 'succeeded', output }),
+      (error: unknown) =>
+        done({
+          stepId: step.stepId,
+          attempt: step.attempt,
+          outcome: 'failed',
+          error: (error instanceof Error ? error.message : String(error)) || 'step failed',
+        }),
+    );
+  }
+
+  private cancelled({ stepId, attempt, reason }: RunningStep & { reason: string }): void {
+    const running = this.running.get(stepId);
+    if (running?.attempt === attempt) {
+      running.controller.abort();
+      this.running.delete(stepId);
+    }
+    for (const [id, report] of this.outbox) {
+      if (report.payload.stepId === stepId && report.payload.attempt === attempt) this.outbox.delete(id);
+    }
+    this.log(`dropped step ${stepId} (attempt ${attempt}): ${reason}`);
+    this.emit('cancelled', stepId, attempt, reason);
+  }
+
+  private acknowledged({ of, ok, code, error }: { of: string; ok: boolean; code?: string; error?: string }): void {
+    const report = this.outbox.get(of);
+    this.outbox.delete(of);
+    if (ok || !report) return;
+    this.log(`relay refused ${report.type} for step ${report.payload.stepId}: ${error ?? code}`);
+    if (code === 'stale_attempt') this.cancelled({ ...report.payload, reason: error ?? 'stale attempt' });
+  }
+
+  /** What heartbeats and hello list: steps being worked on, plus results not yet acked. */
+  private runningSteps(): RunningStep[] {
+    const steps = new Map<string, RunningStep>();
+    for (const [stepId, { attempt }] of this.running) steps.set(`${stepId}:${attempt}`, { stepId, attempt });
+    for (const report of this.outbox.values()) {
+      const { stepId, attempt } = report.payload;
+      steps.set(`${stepId}:${attempt}`, { stepId, attempt });
+    }
+    return [...steps.values()];
+  }
+
+  // --- Sending ------------------------------------------------------------------------
+
+  /** Queues a report until acked; sends it now if connected. */
+  private report<T extends Report['type']>(type: T, payload: Extract<Report, { type: T }>['payload']): void {
+    const report = { id: ulid(), type, payload } as Report;
+    this.outbox.set(report.id, report);
+    if (this.ready) this.transmit(report);
+  }
+
+  private transmit(report: Report): void {
+    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(report));
+  }
+
+  private sendNow(socket: WebSocket, type: string, payload: unknown): void {
+    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id: ulid(), type, payload }));
+  }
+
+  private remember(key: string): void {
+    this.taken.add(key);
+    if (this.taken.size > 1000) this.taken.delete(this.taken.values().next().value!);
+  }
+
+  private log(message: string): void {
+    (this.options.log ?? ((line: string) => console.log(`[daemon] ${line}`)))(message);
+  }
+}

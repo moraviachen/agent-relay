@@ -3,17 +3,22 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "v2 Mac daemon: dials out to the relay and runs agent steps (work in progress).",
+  "description": "v2 Mac daemon: dials out to the relay and runs job steps (milestone 3: fake steps).",
   "scripts": {
     "start": "tsx src/main.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
   },
   "dependencies": {
     "@relay/agents": "*",
     "@relay/protocol": "*",
-    "tsx": "^4.19.2"
+    "tsx": "^4.19.2",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
-    "@types/node": "^22.9.0"
+    "@relay/relay": "*",
+    "@types/node": "^22.9.0",
+    "@types/ws": "^8.18.2",
+    "vitest": "^5.1.2"
   }
 }

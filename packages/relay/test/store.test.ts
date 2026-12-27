@@ -48,14 +48,14 @@ function expectError(fn: () => unknown, code: string): void {
 describe('migrations', () => {
   it('apply once and refuse a database newer than the code', () => {
     const fresh = openDatabase(':memory:');
-    expect(migrate(fresh)).toEqual([1]);
+    expect(migrate(fresh)).toEqual([1, 2]);
     expect(migrate(fresh)).toEqual([]);
     fresh.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (99, ?, 0)').run('future');
     expect(() => migrate(fresh)).toThrow(/schema version 99/);
   });
 
   it('are numbered without gaps', () => {
-    expect(loadMigrations().map((m) => m.version)).toEqual([1]);
+    expect(loadMigrations().map((m) => m.version)).toEqual([1, 2]);
   });
 });
 

@@ -1,0 +1,114 @@
+/**
+ * Messages between the relay and a Mac daemon over the /daemon WebSocket.
+ *
+ * Connecting: the relay sends `challenge`; the daemon answers `hello`, signed
+ * with its device key; the relay answers `welcome` (or closes the socket).
+ *
+ * Delivery: every daemon message except `heartbeat` is acknowledged once the
+ * relay has stored its effect, and the daemon resends unacknowledged messages
+ * after a reconnect. The relay records message ids, so a resend is acked but
+ * not applied twice. Relay -> daemon messages are not resent: leases are the
+ * source of truth, so a lost `assign_step` simply expires and is reassigned.
+ */
+import { z } from 'zod';
+import { Ack, Envelope, Ulid } from './envelope.js';
+import { StepInput, StepKind } from './steps.js';
+
+/** The daemon signs `${DAEMON_SIGNATURE_PREFIX}${nonce}` with its Ed25519 key. */
+export const DAEMON_SIGNATURE_PREFIX = 'agent-relay-daemon-v1:';
+
+/** WebSocket close codes the relay uses. */
+export const CLOSE = {
+  badMessage: 4400,
+  unauthorized: 4401,
+  replaced: 4409, //       the same device connected again
+  versionMismatch: 4426,
+  timeout: 4408, //        no hello in time, or no heartbeat for too long
+} as const;
+
+const Attempt = z.number().int().min(1);
+
+/** A step the daemon is working on (or holds an unsent result for). */
+export const RunningStep = z.object({ stepId: Ulid, attempt: Attempt });
+export type RunningStep = z.infer<typeof RunningStep>;
+
+export const AssignedStep = z.object({
+  stepId: Ulid,
+  jobId: Ulid,
+  kind: StepKind,
+  attempt: Attempt,
+  input: StepInput,
+  /** Folder on the Mac the job is for. */
+  projectPath: z.string(),
+  leaseMs: z.number().int().min(1),
+});
+export type AssignedStep = z.infer<typeof AssignedStep>;
+
+// --- Relay -> daemon -----------------------------------------------------------
+
+const msg = <T extends string, P extends z.ZodType>(type: T, payload: P) =>
+  Envelope.extend({ type: z.literal(type), payload });
+
+export const ServerMessage = z.discriminatedUnion('type', [
+  msg('challenge', z.object({ nonce: z.string().min(16) })),
+  msg('welcome', z.object({ deviceId: Ulid, heartbeatMs: z.number().int().min(1), leaseMs: z.number().int().min(1) })),
+  msg('assign_step', AssignedStep),
+  msg('cancel_step', RunningStep.extend({ reason: z.string() })),
+  Ack,
+]);
+export type ServerMessage = z.infer<typeof ServerMessage>;
+
+// --- Daemon -> relay -----------------------------------------------------------
+
+export const StepResult = z.discriminatedUnion('outcome', [
+  RunningStep.extend({ outcome: z.literal('succeeded'), output: z.unknown() }),
+  RunningStep.extend({ outcome: z.literal('failed'), error: z.string().min(1).max(4000) }),
+]);
+export type StepResult = z.infer<typeof StepResult>;
+
+export const DaemonMessage = z.discriminatedUnion('type', [
+  msg(
+    'hello',
+    z.object({
+      deviceId: Ulid,
+      protocol: z.number().int(),
+      /** base64 Ed25519 signature of DAEMON_SIGNATURE_PREFIX + nonce. */
+      signature: z.string().min(1),
+      /** How many steps it runs at once. */
+      slots: z.number().int().min(1).max(8).default(1),
+      running: z.array(RunningStep).max(64).default([]),
+    }),
+  ),
+  msg('heartbeat', z.object({ running: z.array(RunningStep).max(64) })),
+  msg('step_started', RunningStep),
+  msg('step_result', StepResult),
+  Ack,
+]);
+export type DaemonMessage = z.infer<typeof DaemonMessage>;
+
+// --- Pairing (HTTP) --------------------------------------------------------------
+
+export const CreatePairingCodeBody = z.object({ name: z.string().trim().min(1).max(100).optional() });
+
+export const PairDeviceBody = z.object({
+  /** The one-time code shown in the web app, e.g. "K7QM-2XPA". */
+  code: z.string().trim().min(8).max(20),
+  name: z.string().trim().min(1).max(100),
+  /** base64 DER (SPKI) Ed25519 public key. The private key never leaves the Mac. */
+  publicKey: z.string().min(40).max(200),
+});
+export type PairDeviceBody = z.infer<typeof PairDeviceBody>;
+
+export interface PairingCodeView {
+  code: string;
+  expiresAt: number;
+}
+
+export interface DeviceView {
+  id: string;
+  name: string;
+  createdAt: number;
+  lastSeenAt: number | null;
+  revokedAt: number | null;
+  online: boolean;
+}

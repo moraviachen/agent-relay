@@ -21,7 +21,13 @@ export function parse<T extends z.ZodType>(schema: T, value: unknown): z.infer<T
   throw new HttpError(400, 'bad_request', issues.map((i) => `${i.path || '(body)'}: ${i.message}`).join('; '), issues);
 }
 
-const STORE_STATUS: Record<StoreError['code'], number> = { not_found: 404, conflict: 409, stale_attempt: 409 };
+const STORE_STATUS: Record<StoreError['code'], number> = {
+  not_found: 404,
+  conflict: 409,
+  stale_attempt: 409,
+  unauthorized: 401,
+  invalid: 400,
+};
 
 /** Turns thrown errors into `{ error, message }` JSON with the right status. */
 export function registerErrorHandler(app: FastifyInstance): void {

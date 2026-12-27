@@ -121,8 +121,9 @@ In dev, open `http://localhost:5173/#token=<token from config.json>`.
 
 ### Trying the v2 relay (work in progress)
 
-The v2 relay runs on its own and doesn't touch v1. Until the Mac daemon exists,
-you can play the daemon's part with curl through the dev endpoints:
+The v2 relay runs on its own and doesn't touch v1. Start it, pair the Mac's
+daemon with it, and give it a job; the daemon runs fake steps for now (real
+agents arrive in milestone 4), so a job goes from queued to done in seconds.
 
 ```bash
 npm run relay:dev                     # http://127.0.0.1:8080, data in packages/relay/.relay-data/
@@ -134,6 +135,21 @@ curl -H "Authorization: Bearer $T" -H 'content-type: application/json' \
 curl -N -H "Authorization: Bearer $T" http://127.0.0.1:8080/api/events     # live event stream
 ```
 
+In another terminal, pair the daemon once, then run it:
+
+```bash
+T=$(cat packages/relay/.relay-data/dev-token)
+curl -X POST -H "Authorization: Bearer $T" http://127.0.0.1:8080/api/devices/pairing-codes   # {"code":"K7QM-2XPA",…}
+npm run daemon -- pair http://127.0.0.1:8080 K7QM-2XPA     # key pair + device id in ~/.agent-relay/daemon.json (0600)
+npm run daemon -- run                                      # RELAY_FAKE_STEP_MS sets how long a fake step takes
+```
+
+The daemon dials out (the Mac opens no ports), signs the relay's challenge with
+its Ed25519 key, and keeps its leases alive with heartbeats. Kill it mid-step
+and the step is handed out again once its lease runs out; reconnect within the
+lease and it carries on. Without a daemon, the dev endpoints let you play its
+part with curl.
+
 | Endpoint | What it does |
 | --- | --- |
 | `GET /healthz` | Health check (no token) |
@@ -141,6 +157,9 @@ curl -N -H "Authorization: Bearer $T" http://127.0.0.1:8080/api/events     # liv
 | `GET /api/jobs?state=`, `POST /api/jobs` | List / create jobs; a new job is queued with its plan step |
 | `GET /api/jobs/:id`, `POST /api/jobs/:id/cancel` | One job with its steps / cancel it |
 | `GET /api/events` | Server-Sent Events; resume with `?after=<seq>` or `Last-Event-ID` |
+| `POST /api/devices/pairing-codes`, `POST /api/devices/pair` | One-time code (10 minutes); the daemon trades it for a device id (no token needed) |
+| `GET /api/devices`, `POST /api/devices/:id/revoke` | Paired Macs and whether they're online / revoke one (disconnects it) |
+| `GET /daemon` (WebSocket) | Where daemons connect: challenge, signed hello, then steps, heartbeats and acks |
 | `POST /api/dev/claim`, `/api/dev/steps/:id/start\|succeed\|fail`, `/api/dev/expire` | Act as a daemon (only with `RELAY_DEV_ENDPOINTS=1`, which `relay:dev` sets) |
 
 Results must quote the `attempt` from the claim; once a lease expires and the
@@ -157,8 +176,10 @@ packages/
   server/     v1 Fastify server on the Mac: auth, sessions, delegation, SSE
   web/        React + Vite PWA
   relay/      v2 cloud relay (work in progress): SQLite store and migrations, the job
-              state machine (src/orchestrator/machine.ts), REST API and event stream
-  daemon/     v2 Mac daemon (work in progress): dials out to the relay, runs agent steps
+              state machine (src/orchestrator/machine.ts), REST API, event stream, and
+              the daemon hub (src/hub/DaemonHub.ts: pairing, leases, heartbeats)
+  daemon/     v2 Mac daemon (work in progress): dials out to the relay, runs job steps
+              (fake ones until milestone 4), resends unacknowledged results
 ```
 
 v2 moves orchestration to a small cloud server while all agent work stays on the

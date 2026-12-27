@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@fastify/websocket": "^11.3.8",
     "@relay/protocol": "*",
     "fastify": "^5.12.8",
     "tsx": "^4.19.2",
@@ -22,5 +23,9 @@
   },
   "engines": {
     "node": ">=22.13"
+  },
+  "exports": {
+    "./app": "./src/app.ts",
+    "./db": "./src/db/index.ts"
   }
 }

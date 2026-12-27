@@ -23,7 +23,15 @@ export type Envelope = z.infer<typeof Envelope>;
 
 export const Ack = Envelope.extend({
   type: z.literal('ack'),
-  payload: z.object({ of: Ulid }),
+  payload: z.object({
+    /** Id of the message being acknowledged. */
+    of: Ulid,
+    /** false: the message was understood but refused for good (don't resend it). */
+    ok: z.boolean().default(true),
+    /** Why it was refused, e.g. "stale_attempt". */
+    code: z.string().optional(),
+    error: z.string().optional(),
+  }),
 });
 export type Ack = z.infer<typeof Ack>;
 

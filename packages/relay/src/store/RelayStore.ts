@@ -20,7 +20,7 @@ import { transaction, type Db } from '../db/database.js';
 import { createJob, decide, MAX_ATTEMPTS, type Command, type JobInput, type JobSnapshot } from '../orchestrator/machine.js';
 import { ulid } from '../ulid.js';
 
-export type StoreErrorCode = 'not_found' | 'conflict' | 'stale_attempt';
+export type StoreErrorCode = 'not_found' | 'conflict' | 'stale_attempt' | 'unauthorized' | 'invalid';
 
 export class StoreError extends Error {
   constructor(
@@ -36,6 +36,10 @@ export interface StoreOptions {
 }
 
 type Listener = (event: RelayEventV2) => void;
+
+export type HandleOutcome<T> =
+  | { duplicate: false; ok: true; value: T }
+  | { duplicate: boolean; ok: boolean; code?: string; error?: string; value?: undefined };
 
 interface ProjectRow {
   id: string;
@@ -244,6 +248,62 @@ export class RelayStore {
       }
     }
     return expired.length;
+  }
+
+  /** Steps currently leased to a device (leased or running). */
+  openStepsFor(deviceId: string): StepView[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM steps WHERE lease_device_id = ? AND state IN ('leased','running') ORDER BY created_at`)
+      .all(deviceId) as unknown as StepRow[];
+    return rows.map(stepView);
+  }
+
+  /** The Mac folder a job works in. */
+  projectPathForJob(jobId: string): string {
+    const row = this.db
+      .prepare('SELECT p.path FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?')
+      .get(jobId) as { path: string } | undefined;
+    if (!row) throw new StoreError('not_found', `no job ${jobId}`);
+    return row.path;
+  }
+
+  /**
+   * Applies a daemon message at most once. The message id is recorded in the
+   * same transaction as its effect, so a resent message (same id) is answered
+   * with the original outcome instead of being applied again. A refusal
+   * (StoreError) is final: its partial writes are rolled back, but the refusal
+   * itself is recorded so the resend gets the same answer.
+   */
+  handleOnce<T>(deviceId: string, messageId: string, fn: () => T): HandleOutcome<T> {
+    return this.write(() => {
+      const previous = this.db
+        .prepare('SELECT outcome FROM inbox WHERE device_id = ? AND message_id = ?')
+        .get(deviceId, messageId) as { outcome: string | null } | undefined;
+      if (previous) return { duplicate: true, ok: previous.outcome === null, code: previous.outcome ?? undefined };
+
+      const mark = this.pending.length;
+      this.db.exec('SAVEPOINT handle_once');
+      let outcome: HandleOutcome<T>;
+      try {
+        outcome = { duplicate: false, ok: true, value: fn() };
+        this.db.exec('RELEASE handle_once');
+      } catch (error) {
+        this.db.exec('ROLLBACK TO handle_once');
+        this.db.exec('RELEASE handle_once');
+        if (!(error instanceof StoreError)) throw error;
+        this.pending.length = mark;
+        outcome = { duplicate: false, ok: false, code: error.code, error: error.message };
+      }
+      this.db
+        .prepare('INSERT INTO inbox (device_id, message_id, received_at, outcome) VALUES (?, ?, ?, ?)')
+        .run(deviceId, messageId, this.now(), outcome.ok ? null : (outcome.code ?? 'error'));
+      return outcome;
+    });
+  }
+
+  /** Forgets handled message ids older than `ageMs` (resends never arrive that late). */
+  pruneInbox(ageMs: number): number {
+    return Number(this.db.prepare('DELETE FROM inbox WHERE received_at < ?').run(this.now() - ageMs).changes);
   }
 
   // -------------------------------------------------------------------------

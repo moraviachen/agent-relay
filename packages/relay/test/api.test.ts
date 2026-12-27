@@ -2,10 +2,10 @@ import { DAEMON_PROTOCOL_VERSION, type JobDetail, type RelayEventV2, type StepVi
 import type { Socket } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { buildRelay } from '../src/app.js';
+import { createRelay } from '../src/app.js';
 import { openDatabase } from '../src/db/database.js';
 import { migrate } from '../src/db/migrate.js';
-import { RelayStore } from '../src/store/RelayStore.js';
+import type { RelayStore } from '../src/store/RelayStore.js';
 
 const TOKEN = 'test-token';
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -16,13 +16,13 @@ let store: RelayStore;
 function makeApp(devEndpoints = true): FastifyInstance {
   const db = openDatabase(':memory:');
   migrate(db);
-  store = new RelayStore(db);
-  const relay = buildRelay({ store, devToken: TOKEN, devEndpoints, heartbeatMs: 50 });
+  const relay = createRelay({ db, devToken: TOKEN, devEndpoints, sseHeartbeatMs: 50 });
+  store = relay.store;
   // fetch() may open a spare connection it never uses; drop it so close() is quick.
   const sockets: Socket[] = [];
-  relay.server.on('connection', (socket: Socket) => sockets.push(socket));
-  relay.addHook('preClose', async () => sockets.forEach((socket) => socket.destroy()));
-  return relay;
+  relay.app.server.on('connection', (socket: Socket) => sockets.push(socket));
+  relay.app.addHook('preClose', async () => sockets.forEach((socket) => socket.destroy()));
+  return relay.app;
 }
 
 beforeEach(() => {
