@@ -36,9 +36,9 @@ async function post(url: string, body?: unknown) {
   return app.inject({ method: 'POST', url, headers: auth, ...(body === undefined ? {} : { payload: body as object }) });
 }
 
-async function newJob(prompt = 'Build it'): Promise<JobDetail> {
+async function newJob(prompt = 'Build it', autopilot = true): Promise<JobDetail> {
   const project = (await post('/api/projects', { name: 'cats', path: '~/Projects/cats' })).json();
-  const response = await post('/api/jobs', { projectId: project.id, prompt });
+  const response = await post('/api/jobs', { projectId: project.id, prompt, autopilot });
   expect(response.statusCode).toBe(201);
   return response.json();
 }
@@ -102,6 +102,22 @@ describe('relay API', () => {
     expect(done.json()).toMatchObject({ state: 'implementing', steps: [{ state: 'succeeded' }, { kind: 'implement', state: 'queued' }] });
 
     expect((await post('/api/dev/expire')).json()).toEqual({ expired: 0 });
+  });
+
+  it('approves a plan or asks for changes', async () => {
+    const job = await newJob('Build it', false);
+    const step: StepView = (await post('/api/dev/claim', {})).json();
+    await post(`/api/dev/steps/${step.id}/succeed`, { attempt: 1, output: { tasks: [{ title: 'One' }] } });
+    expect((await post(`/api/jobs/${job.id}/plan/changes`, { feedback: '' })).statusCode).toBe(400);
+
+    const again = await post(`/api/jobs/${job.id}/plan/changes`, { feedback: 'Two steps please' });
+    expect(again.json()).toMatchObject({ state: 'queued' });
+    const second: StepView = (await post('/api/dev/claim', {})).json();
+    await post(`/api/dev/steps/${second.id}/succeed`, { attempt: 1, output: { tasks: [{ title: 'One' }, { title: 'Two' }] } });
+
+    const approved = await post(`/api/jobs/${job.id}/plan/approve`, {});
+    expect(approved.json()).toMatchObject({ state: 'implementing', plan: { tasks: [{ title: 'One' }, { title: 'Two' }] } });
+    expect((await post(`/api/jobs/${job.id}/plan/approve`, {})).statusCode).toBe(409);
   });
 
   it('hides the dev endpoints unless enabled', async () => {

@@ -14,7 +14,10 @@ import type {
   RelayEventV2,
   StepKind,
   StepState,
+  StepUsage,
   StepView,
+  Task,
+  UsageReport,
 } from '@relay/protocol/v2';
 import { transaction, type Db } from '../db/database.js';
 import { createJob, decide, MAX_ATTEMPTS, type Command, type JobInput, type JobSnapshot } from '../orchestrator/machine.js';
@@ -55,9 +58,11 @@ interface JobRow {
   prompt: string;
   state: JobState;
   paused_from: JobState | null;
+  autopilot: number;
   rework_count: number;
   plan: string | null;
   task_index: number;
+  branch: string;
   error: string | null;
   version: number;
   created_at: number;
@@ -119,19 +124,20 @@ export class RelayStore {
   // Jobs
   // -------------------------------------------------------------------------
 
-  createJob(body: CreateJobBody, actor: string): JobDetail {
+  createJob(body: Pick<CreateJobBody, 'projectId' | 'prompt'> & { autopilot?: boolean }, actor: string): JobDetail {
     return this.write(() => {
       if (!this.db.prepare('SELECT 1 FROM projects WHERE id = ?').get(body.projectId)) {
         throw new StoreError('not_found', `no project ${body.projectId}`);
       }
-      const { next, commands } = createJob(body.prompt);
+      const { next, commands } = createJob(body.prompt, body.autopilot ?? false);
       const now = this.now();
+      const id = ulid(now);
       const row = this.db
         .prepare(
-          `INSERT INTO jobs (id, project_id, prompt, state, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?) RETURNING *`,
+          `INSERT INTO jobs (id, project_id, prompt, state, autopilot, branch, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
         )
-        .get(ulid(now), body.projectId, body.prompt, next.state, now, now) as unknown as JobRow;
+        .get(id, body.projectId, body.prompt, next.state, next.autopilot ? 1 : 0, branchFor(id), now, now) as unknown as JobRow;
       this.emitJob(row, actor);
       for (const command of commands) this.run(command, row.id, actor, undefined);
       return this.detail(row.id);
@@ -147,6 +153,22 @@ export class RelayStore {
       ? this.db.prepare('SELECT * FROM jobs WHERE state = ? ORDER BY created_at DESC LIMIT ?').all(filter.state, filter.limit)
       : this.db.prepare('SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?').all(filter.limit);
     return (rows as unknown as JobRow[]).map(jobView);
+  }
+
+  /** Approves the plan of a job in plan_review, optionally with edited tasks. */
+  approvePlan(id: string, tasks: Task[] | undefined, actor: string): JobDetail {
+    return this.write(() => {
+      this.apply(this.requireJob(id), { type: 'plan_approved', tasks }, actor);
+      return this.detail(id);
+    });
+  }
+
+  /** Sends a job in plan_review back for a new plan, with what to change. */
+  requestPlanChanges(id: string, feedback: string, actor: string): JobDetail {
+    return this.write(() => {
+      this.apply(this.requireJob(id), { type: 'plan_changes_requested', feedback }, actor);
+      return this.detail(id);
+    });
   }
 
   cancelJob(id: string, actor: string): JobDetail {
@@ -181,7 +203,7 @@ export class RelayStore {
         .get(deviceId, now + leaseMs) as unknown as StepRow | undefined;
       if (!row) return undefined;
       this.emitStep(row, `device:${deviceId}`);
-      return stepView(row);
+      return this.view(row);
     });
   }
 
@@ -190,7 +212,7 @@ export class RelayStore {
       const step = this.fencedStep(stepId, attempt);
       if (step.state !== 'leased') throw new StoreError('conflict', `step is already ${step.state}`);
       this.markRunning(step, actor);
-      return stepView(this.requireStep(stepId));
+      return this.view(this.requireStep(stepId));
     });
   }
 
@@ -200,13 +222,14 @@ export class RelayStore {
       const row = this.db
         .prepare('UPDATE steps SET lease_expires_at = ? WHERE id = ? RETURNING *')
         .get(this.now() + leaseMs, stepId) as unknown as StepRow;
-      return stepView(row);
+      return this.view(row);
     });
   }
 
-  succeedStep(stepId: string, attempt: number, output: unknown, actor: string): JobDetail {
+  succeedStep(stepId: string, attempt: number, output: unknown, actor: string, usage?: UsageReport): JobDetail {
     return this.write(() => {
       let step = this.fencedStep(stepId, attempt);
+      if (usage) this.recordUsage(step, usage);
       if (step.state === 'leased') step = this.markRunning(step, actor);
       const input: JobInput = {
         type: 'step_succeeded',
@@ -225,9 +248,10 @@ export class RelayStore {
     });
   }
 
-  failStep(stepId: string, attempt: number, error: string, actor: string): JobDetail {
+  failStep(stepId: string, attempt: number, error: string, actor: string, usage?: UsageReport): JobDetail {
     return this.write(() => {
       const step = this.fencedStep(stepId, attempt);
+      if (usage) this.recordUsage(step, usage);
       this.failAttempt(step, error, actor);
       return this.detail(step.job_id);
     });
@@ -255,16 +279,16 @@ export class RelayStore {
     const rows = this.db
       .prepare(`SELECT * FROM steps WHERE lease_device_id = ? AND state IN ('leased','running') ORDER BY created_at`)
       .all(deviceId) as unknown as StepRow[];
-    return rows.map(stepView);
+    return rows.map((row) => this.view(row));
   }
 
-  /** The Mac folder a job works in. */
-  projectPathForJob(jobId: string): string {
+  /** The Mac folder a job works in, and its branch. */
+  workspaceForJob(jobId: string): { projectPath: string; branch: string } {
     const row = this.db
-      .prepare('SELECT p.path FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?')
-      .get(jobId) as { path: string } | undefined;
+      .prepare('SELECT p.path, j.branch FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?')
+      .get(jobId) as { path: string; branch: string } | undefined;
     if (!row) throw new StoreError('not_found', `no job ${jobId}`);
-    return row.path;
+    return { projectPath: row.path, branch: row.branch };
   }
 
   /**
@@ -499,8 +523,37 @@ export class RelayStore {
   }
 
   private detail(jobId: string): JobDetail {
+    const job = jobView(this.requireJob(jobId));
     const steps = this.db.prepare('SELECT * FROM steps WHERE job_id = ? ORDER BY seq').all(jobId) as unknown as StepRow[];
-    return { ...jobView(this.requireJob(jobId)), steps: steps.map(stepView) };
+    const { projectPath } = this.workspaceForJob(jobId);
+    return {
+      ...job,
+      steps: steps.map((row) => this.view(row)),
+      projectPath,
+      mergeCommand: job.state === 'done' ? mergeCommand(projectPath, job.branch) : null,
+    };
+  }
+
+  private view(row: StepRow): StepView {
+    const usage = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n, SUM(input_tokens) AS input, SUM(output_tokens) AS output, SUM(cost_usd) AS cost
+           FROM usage WHERE step_id = ?`,
+      )
+      .get(row.id) as { n: number; input: number | null; output: number | null; cost: number | null };
+    const total: StepUsage | null = usage.n
+      ? { inputTokens: usage.input ?? 0, outputTokens: usage.output ?? 0, costUsd: usage.cost ?? 0 }
+      : null;
+    return stepView(row, total);
+  }
+
+  private recordUsage(step: StepRow, usage: UsageReport): void {
+    this.db
+      .prepare(
+        `INSERT INTO usage (step_id, attempt, model, input_tokens, output_tokens, cost_usd, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(step.id, step.attempt, usage.model, usage.inputTokens, usage.outputTokens, usage.costUsd, this.now());
   }
 
   private emitJob(row: JobRow, actor: string): void {
@@ -508,7 +561,7 @@ export class RelayStore {
   }
 
   private emitStep(row: StepRow, actor: string): void {
-    this.emit('step.upsert', actor, row.job_id, row.id, { step: stepView(row) });
+    this.emit('step.upsert', actor, row.job_id, row.id, { step: this.view(row) });
   }
 
   private emit(type: RelayEventV2['type'], actor: string, jobId: string | null, stepId: string | null, payload: object): void {
@@ -528,6 +581,7 @@ function snapshot(row: JobRow): JobSnapshot {
   return {
     state: row.state,
     pausedFrom: row.paused_from,
+    autopilot: row.autopilot === 1,
     reworkCount: row.rework_count,
     plan: row.plan ? JSON.parse(row.plan) : null,
     taskIndex: row.task_index,
@@ -551,6 +605,8 @@ function jobView(row: JobRow): JobView {
     prompt: row.prompt,
     state: row.state,
     pausedFrom: row.paused_from,
+    autopilot: row.autopilot === 1,
+    branch: row.branch,
     reworkCount: row.rework_count,
     plan: row.plan ? JSON.parse(row.plan) : null,
     taskIndex: row.task_index,
@@ -561,7 +617,7 @@ function jobView(row: JobRow): JobView {
   };
 }
 
-function stepView(row: StepRow): StepView {
+function stepView(row: StepRow, usage: StepUsage | null): StepView {
   return {
     id: row.id,
     jobId: row.job_id,
@@ -573,12 +629,25 @@ function stepView(row: StepRow): StepView {
     input: JSON.parse(row.input),
     output: row.output === null ? null : JSON.parse(row.output),
     error: row.error,
+    usage,
     leaseDeviceId: row.lease_device_id,
     leaseExpiresAt: row.lease_expires_at,
     createdAt: row.created_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
   };
+}
+
+/** The branch a job's commits go to, e.g. relay/0b8q2x7kfa. */
+export function branchFor(jobId: string): string {
+  return `relay/${jobId.slice(-10).toLowerCase()}`;
+}
+
+/** What to paste in Terminal to take a finished job's work. */
+export function mergeCommand(projectPath: string, branch: string): string {
+  const quote = (value: string) => (/^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
+  const folder = projectPath.startsWith('~/') ? `~/${quote(projectPath.slice(2))}` : quote(projectPath);
+  return `cd ${folder} && git merge --no-ff --no-edit ${branch} && git branch -d ${branch}`;
 }
 
 function toEvent(seq: number, type: string, actor: string, at: number, payload: Record<string, unknown> | object): RelayEventV2 {

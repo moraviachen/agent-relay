@@ -3,9 +3,12 @@
  * job's next state plus the commands to carry out, or a refusal. No database,
  * no clock, no I/O, so every transition is unit-testable.
  *
- *   queued -> planning -> implementing (one step per plan task) -> reviewing -> done
- *                                ^                                    |
- *                                +------- rework (at most 2) ---------+
+ *   queued -> planning -> plan_review -> implementing (one step per plan task) -> reviewing -> done
+ *      ^                       |                ^                                    |
+ *      +--- changes requested -+                +------- rework (at most 2) ---------+
+ *
+ * plan_review waits for you to approve the plan (optionally edited) or ask for
+ * changes; autopilot jobs skip it and start implementing straight away.
  *
  * Any active state can pause in needs_approval and resume; any non-terminal
  * state can be cancelled; a step that fails its last attempt fails the job.
@@ -17,6 +20,7 @@ import {
   TERMINAL_JOB_STATES,
   type ImplementInput,
   type JobState,
+  type Task,
   type StepInput,
   type StepKind,
 } from '@relay/protocol/v2';
@@ -28,6 +32,7 @@ export const MAX_ATTEMPTS = 3;
 export interface JobSnapshot {
   state: JobState;
   pausedFrom: JobState | null;
+  autopilot: boolean;
   reworkCount: number;
   plan: PlanOutput | null;
   taskIndex: number;
@@ -41,6 +46,8 @@ export type JobInput =
   | { type: 'step_failed'; kind: StepKind; error: string; attempt: number; maxAttempts: number }
   | { type: 'approval_requested' }
   | { type: 'approval_resolved' }
+  | { type: 'plan_approved'; tasks?: Task[] }
+  | { type: 'plan_changes_requested'; feedback: string }
   | { type: 'cancel' };
 
 export type Command =
@@ -65,9 +72,9 @@ export function isTerminal(state: JobState): boolean {
 }
 
 /** A new job: queued, with its plan step. */
-export function createJob(prompt: string): { next: JobSnapshot; commands: Command[] } {
+export function createJob(prompt: string, autopilot = false): { next: JobSnapshot; commands: Command[] } {
   return {
-    next: { state: 'queued', pausedFrom: null, reworkCount: 0, plan: null, taskIndex: 0, error: null, prompt },
+    next: { state: 'queued', pausedFrom: null, autopilot, reworkCount: 0, plan: null, taskIndex: 0, error: null, prompt },
     commands: [{ type: 'enqueue_step', kind: 'plan', input: { kind: 'plan', prompt } }],
   };
 }
@@ -86,6 +93,23 @@ export function decide(job: JobSnapshot, input: JobInput): Decision {
     case 'approval_resolved':
       if (job.state !== 'needs_approval' || !job.pausedFrom) return refuse('no approval is pending');
       return ok({ ...job, state: job.pausedFrom, pausedFrom: null }, []);
+
+    case 'plan_approved': {
+      if (job.state !== 'plan_review' || !job.plan) return refuse('no plan is waiting for approval');
+      const parsed = input.tasks ? PlanOutput.safeParse({ tasks: input.tasks }) : { success: true as const, data: job.plan };
+      if (!parsed.success) return refuse(`the edited plan is invalid: ${summarize(parsed.error)}`);
+      return ok({ ...job, state: 'implementing', plan: parsed.data, taskIndex: 0 }, [implementTask(job.prompt, parsed.data, 0)]);
+    }
+
+    case 'plan_changes_requested':
+      if (job.state !== 'plan_review') return refuse('no plan is waiting for approval');
+      return ok({ ...job, state: 'queued', plan: null, taskIndex: 0 }, [
+        {
+          type: 'enqueue_step',
+          kind: 'plan',
+          input: { kind: 'plan', prompt: job.prompt, feedback: input.feedback, previousTasks: job.plan?.tasks },
+        },
+      ]);
 
     case 'step_started': {
       const phase = PHASE[input.kind];
@@ -124,6 +148,7 @@ function afterPlan(job: JobSnapshot, output: unknown, retry: (error: string) => 
   const parsed = PlanOutput.safeParse(output);
   if (!parsed.success) return retry(`plan output is invalid: ${summarize(parsed.error)}`);
   const plan = parsed.data;
+  if (!job.autopilot) return ok({ ...job, state: 'plan_review', plan, taskIndex: 0 }, []);
   return ok({ ...job, state: 'implementing', plan, taskIndex: 0 }, [implementTask(job.prompt, plan, 0)]);
 }
 

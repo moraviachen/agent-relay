@@ -67,7 +67,7 @@ const reworkInput = (notes: string): StepInput => ({
 /** A job that has planned and implemented both tasks, now in review. */
 function inReview(): JobSnapshot {
   return run(
-    createJob('Build it').next,
+    createJob('Build it', true).next,
     started('plan'),
     succeeded('plan', planInput, PLAN),
     started('implement'),
@@ -85,7 +85,7 @@ describe('job state machine', () => {
   });
 
   it('runs plan, one implement step per task, then review, then done', () => {
-    let job = createJob('Build it').next;
+    let job = createJob('Build it', true).next;
 
     let step = run(job, started('plan'));
     expect(step.job.state).toBe('planning');
@@ -107,7 +107,7 @@ describe('job state machine', () => {
   });
 
   it('retries a step whose output is invalid, and fails the job on the last attempt', () => {
-    const planning = run(createJob('Build it').next, started('plan')).job;
+    const planning = run(createJob('Build it', true).next, started('plan')).job;
 
     const first = decide(planning, succeeded('plan', planInput, { tasks: [] }, 1));
     expect(first).toMatchObject({ ok: true, next: { state: 'planning' }, commands: [{ type: 'retry_step' }] });
@@ -121,7 +121,7 @@ describe('job state machine', () => {
   });
 
   it('retries failed attempts until the limit', () => {
-    const implementing = run(createJob('Build it').next, started('plan'), succeeded('plan', planInput, PLAN)).job;
+    const implementing = run(createJob('Build it', true).next, started('plan'), succeeded('plan', planInput, PLAN)).job;
     for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt++) {
       expect(run(implementing, failed('implement', attempt)).commands).toEqual([{ type: 'retry_step', error: 'boom' }]);
     }
@@ -130,7 +130,7 @@ describe('job state machine', () => {
   });
 
   it('lets a plan step fail before it ever started (lease expired)', () => {
-    const queued = createJob('Build it').next;
+    const queued = createJob('Build it', true).next;
     expect(run(queued, failed('plan', 1))).toMatchObject({ job: { state: 'queued' }, commands: [{ type: 'retry_step' }] });
   });
 
@@ -158,7 +158,7 @@ describe('job state machine', () => {
   });
 
   it('pauses for approval and resumes where it was', () => {
-    const implementing = run(createJob('Build it').next, started('plan'), succeeded('plan', planInput, PLAN)).job;
+    const implementing = run(createJob('Build it', true).next, started('plan'), succeeded('plan', planInput, PLAN)).job;
     const waiting = run(implementing, { type: 'approval_requested' }).job;
     expect(waiting).toMatchObject({ state: 'needs_approval', pausedFrom: 'implementing' });
     expect(decide(waiting, succeeded('implement', taskInput(1), {})).ok).toBe(false);
@@ -178,7 +178,7 @@ describe('job state machine', () => {
   });
 
   describe('refuses', () => {
-    const base = createJob('Build it').next;
+    const base = createJob('Build it', true).next;
     const cases: Array<[string, JobSnapshot, JobInput]> = [
       ['an implement step starting while planning', { ...base, state: 'planning' }, started('implement')],
       ['a review step starting while queued', base, started('review')],
@@ -206,6 +206,54 @@ describe('job state machine', () => {
   });
 
   it('knows every job state', () => {
-    expect(JOB_STATES).toHaveLength(8);
+    expect(JOB_STATES).toHaveLength(9);
+  });
+
+  describe('plan review (the default)', () => {
+    const planned = () => run(createJob('Build it').next, started('plan'), succeeded('plan', planInput, PLAN));
+
+    it('stops after planning until the plan is approved', () => {
+      const { job, commands } = planned();
+      expect(job).toMatchObject({ state: 'plan_review', autopilot: false, plan: { tasks: [{ title: 'Add the model' }, { title: 'Add the route' }] } });
+      expect(commands).toEqual([]);
+
+      const approved = run(job, { type: 'plan_approved' });
+      expect(approved.job.state).toBe('implementing');
+      expect(approved.commands).toEqual([{ type: 'enqueue_step', kind: 'implement', input: taskInput(1) }]);
+    });
+
+    it('takes your edits to the tasks', () => {
+      const approved = run(planned().job, { type: 'plan_approved', tasks: [{ title: 'Just one thing', detail: '', files: [] }] });
+      expect(approved.job.plan?.tasks).toHaveLength(1);
+      expect(approved.commands).toEqual([
+        {
+          type: 'enqueue_step',
+          kind: 'implement',
+          input: { kind: 'implement', prompt: 'Build it', task: { title: 'Just one thing', detail: '', files: [] }, taskNumber: 1, taskCount: 1 },
+        },
+      ]);
+      expect(decide(planned().job, { type: 'plan_approved', tasks: [] }).ok).toBe(false);
+    });
+
+    it('plans again with your feedback', () => {
+      const again = run(planned().job, { type: 'plan_changes_requested', feedback: 'Use SQLite' });
+      expect(again.job).toMatchObject({ state: 'queued', plan: null });
+      expect(again.commands).toEqual([
+        {
+          type: 'enqueue_step',
+          kind: 'plan',
+          input: { kind: 'plan', prompt: 'Build it', feedback: 'Use SQLite', previousTasks: PLAN.tasks.map((t) => ({ ...t })) },
+        },
+      ]);
+      // The new plan goes back to review.
+      expect(run(again.job, started('plan'), succeeded('plan', planInput, PLAN)).job.state).toBe('plan_review');
+    });
+
+    it('refuses plan answers at the wrong time, and can be cancelled while waiting', () => {
+      const implementing = run(createJob('Build it', true).next, started('plan'), succeeded('plan', planInput, PLAN)).job;
+      expect(decide(implementing, { type: 'plan_approved' }).ok).toBe(false);
+      expect(decide(implementing, { type: 'plan_changes_requested', feedback: 'x' }).ok).toBe(false);
+      expect(run(planned().job, { type: 'cancel' }).job.state).toBe('cancelled');
+    });
   });
 });

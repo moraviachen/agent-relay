@@ -122,8 +122,10 @@ In dev, open `http://localhost:5173/#token=<token from config.json>`.
 ### Trying the v2 relay (work in progress)
 
 The v2 relay runs on its own and doesn't touch v1. Start it, pair the Mac's
-daemon with it, and give it a job; the daemon runs fake steps for now (real
-agents arrive in milestone 4), so a job goes from queued to done in seconds.
+daemon with it, and give it a job: Claude plans it, you approve the plan, the
+local model implements it task by task, Claude reviews it, and the work waits
+on a branch for you to merge. (Or run the daemon with `--fake` to try the flow
+in seconds without any agents.)
 
 ```bash
 npm run relay:dev                     # http://127.0.0.1:8080, data in packages/relay/.relay-data/
@@ -141,8 +143,51 @@ In another terminal, pair the daemon once, then run it:
 T=$(cat packages/relay/.relay-data/dev-token)
 curl -X POST -H "Authorization: Bearer $T" http://127.0.0.1:8080/api/devices/pairing-codes   # {"code":"K7QM-2XPA",…}
 npm run daemon -- pair http://127.0.0.1:8080 K7QM-2XPA     # key pair + device id in ~/.agent-relay/daemon.json (0600)
-npm run daemon -- run                                      # RELAY_FAKE_STEP_MS sets how long a fake step takes
+npm run daemon -- run                                      # real agents (needs Claude Code signed in, Ollama with gpt-oss:20b)
+npm run daemon -- run --fake                               # pretend steps; RELAY_FAKE_STEP_MS sets how long one takes
 ```
+
+A job's project must be a git repository with at least one commit, in
+`~/Projects` (change with `allowedWorkdirs` in `~/.agent-relay/daemon.json`).
+Each step runs in its own git worktree under `~/.agent-relay/worktrees`, so
+your checkout is never touched; implement steps commit to the job's branch
+(`relay/…`). What agents may do is decided on the Mac (`packages/daemon/src/policy.ts`):
+planning reads only, implementing edits files only, reviewing reads and may run
+test commands (`reviewCommands` in daemon.json).
+
+#### Local model
+
+Claude Code sends long built-in instructions with every request. If the local
+model's context is smaller than that, your actual task is cut off and the model
+answers something random (a story, "how can I help?"). Give the model a large
+context that doesn't depend on environment variables, and tell Claude Code its size:
+
+```bash
+printf 'FROM gpt-oss:20b\nPARAMETER num_ctx 65536\n' > /tmp/Modelfile
+ollama create gpt-oss:20b-64k -f /tmp/Modelfile
+```
+
+Then in `~/.agent-relay/config.json`, give the `local` profile
+`"model": "gpt-oss:20b-64k"` and add `"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "65536"`
+to its `env`. `npm run daemon -- check` asks the model to say PONG through
+Claude Code, exactly as steps do; the daemon also runs this check when it
+starts. Every step's conversation (prompt, tool calls, permission decisions,
+replies) is saved in `~/.agent-relay/logs/<job>/`, and an implement step that
+changes no files counts as a failed attempt rather than going to review.
+
+By default a job stops after planning so you can check the plan:
+
+```bash
+curl -H "Authorization: Bearer $T" http://127.0.0.1:8080/api/jobs/<id>            # state "plan_review", plan.tasks
+curl -X POST -H "Authorization: Bearer $T" -H 'content-type: application/json' -d '{}' \
+     http://127.0.0.1:8080/api/jobs/<id>/plan/approve                               # or send {"tasks":[…]} with your edits
+curl -X POST -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+     -d '{"feedback":"Use SQLite, not files"}' http://127.0.0.1:8080/api/jobs/<id>/plan/changes
+```
+
+Create the job with `"autopilot": true` to skip that stop. When the job is
+`done`, its `mergeCommand` (in `GET /api/jobs/:id`) is the one line that merges
+the branch into what you have checked out and deletes it.
 
 The daemon dials out (the Mac opens no ports), signs the relay's challenge with
 its Ed25519 key, and keeps its leases alive with heartbeats. Kill it mid-step
@@ -155,7 +200,8 @@ part with curl.
 | `GET /healthz` | Health check (no token) |
 | `GET/POST /api/projects` | List / add projects (a folder on the Mac) |
 | `GET /api/jobs?state=`, `POST /api/jobs` | List / create jobs; a new job is queued with its plan step |
-| `GET /api/jobs/:id`, `POST /api/jobs/:id/cancel` | One job with its steps / cancel it |
+| `GET /api/jobs/:id`, `POST /api/jobs/:id/cancel` | One job with its steps, usage and (when done) merge command / cancel it |
+| `POST /api/jobs/:id/plan/approve`, `POST /api/jobs/:id/plan/changes` | Approve the plan (optionally edited) / send it back with feedback |
 | `GET /api/events` | Server-Sent Events; resume with `?after=<seq>` or `Last-Event-ID` |
 | `POST /api/devices/pairing-codes`, `POST /api/devices/pair` | One-time code (10 minutes); the daemon trades it for a device id (no token needed) |
 | `GET /api/devices`, `POST /api/devices/:id/revoke` | Paired Macs and whether they're online / revoke one (disconnects it) |
@@ -179,7 +225,8 @@ packages/
               state machine (src/orchestrator/machine.ts), REST API, event stream, and
               the daemon hub (src/hub/DaemonHub.ts: pairing, leases, heartbeats)
   daemon/     v2 Mac daemon (work in progress): dials out to the relay, runs job steps
-              (fake ones until milestone 4), resends unacknowledged results
+              with real agents in git worktrees (src/runners/agent.ts), enforces what
+              they may do (src/policy.ts), resends unacknowledged results
 ```
 
 v2 moves orchestration to a small cloud server while all agent work stays on the

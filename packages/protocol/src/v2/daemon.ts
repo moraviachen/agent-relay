@@ -40,6 +40,8 @@ export const AssignedStep = z.object({
   input: StepInput,
   /** Folder on the Mac the job is for. */
   projectPath: z.string(),
+  /** Branch that collects the job's commits (created from HEAD by the first step). */
+  branch: z.string().regex(/^relay\/[a-z0-9-]+$/),
   leaseMs: z.number().int().min(1),
 });
 export type AssignedStep = z.infer<typeof AssignedStep>;
@@ -60,9 +62,17 @@ export type ServerMessage = z.infer<typeof ServerMessage>;
 
 // --- Daemon -> relay -----------------------------------------------------------
 
+export const UsageReport = z.object({
+  model: z.string().max(100),
+  inputTokens: z.number().int().min(0),
+  outputTokens: z.number().int().min(0),
+  costUsd: z.number().min(0),
+});
+export type UsageReport = z.infer<typeof UsageReport>;
+
 export const StepResult = z.discriminatedUnion('outcome', [
-  RunningStep.extend({ outcome: z.literal('succeeded'), output: z.unknown() }),
-  RunningStep.extend({ outcome: z.literal('failed'), error: z.string().min(1).max(4000) }),
+  RunningStep.extend({ outcome: z.literal('succeeded'), output: z.unknown(), usage: UsageReport.optional() }),
+  RunningStep.extend({ outcome: z.literal('failed'), error: z.string().min(1).max(4000), usage: UsageReport.optional() }),
 ]);
 export type StepResult = z.infer<typeof StepResult>;
 

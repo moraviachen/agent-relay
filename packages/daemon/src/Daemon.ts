@@ -172,14 +172,19 @@ export class Daemon extends EventEmitter {
       if (!controller.signal.aborted) this.report('step_result', payload);
       this.emit('finished', step);
     };
+    const usage = () => {
+      const report = this.options.runner.takeUsage?.(step);
+      return report ? { usage: report } : {};
+    };
     this.options.runner.run(step, controller.signal).then(
-      (output) => done({ stepId: step.stepId, attempt: step.attempt, outcome: 'succeeded', output }),
+      (output) => done({ stepId: step.stepId, attempt: step.attempt, outcome: 'succeeded', output, ...usage() }),
       (error: unknown) =>
         done({
           stepId: step.stepId,
           attempt: step.attempt,
           outcome: 'failed',
-          error: (error instanceof Error ? error.message : String(error)) || 'step failed',
+          error: ((error instanceof Error ? error.message : String(error)) || 'step failed').slice(0, 4000),
+          ...usage(),
         }),
     );
   }

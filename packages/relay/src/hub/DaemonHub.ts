@@ -166,8 +166,8 @@ export class DaemonHub {
       const { stepId, attempt } = message.payload;
       if (message.type === 'step_started') return void this.store.startStep(stepId, attempt, actor);
       const result = message.payload;
-      if (result.outcome === 'succeeded') return void this.store.succeedStep(stepId, attempt, result.output, actor);
-      return void this.store.failStep(stepId, attempt, result.error, actor);
+      if (result.outcome === 'succeeded') return void this.store.succeedStep(stepId, attempt, result.output, actor, result.usage);
+      return void this.store.failStep(stepId, attempt, result.error, actor, result.usage);
     });
     connection.send({
       type: 'ack',
@@ -233,7 +233,7 @@ export class DaemonHub {
       kind: step.kind,
       attempt: step.attempt,
       input: step.input,
-      projectPath: this.store.projectPathForJob(step.jobId),
+      ...this.store.workspaceForJob(step.jobId),
       leaseMs: this.options.leaseMs,
     };
   }

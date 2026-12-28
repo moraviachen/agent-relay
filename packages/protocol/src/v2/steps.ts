@@ -22,6 +22,9 @@ export type Task = z.infer<typeof Task>;
 export const PlanInput = z.object({
   kind: z.literal('plan'),
   prompt: z.string(),
+  /** Set when you asked for changes to an earlier plan. */
+  feedback: z.string().optional(),
+  previousTasks: z.array(Task).optional(),
 });
 
 export const ImplementInput = z.object({

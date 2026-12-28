@@ -35,7 +35,7 @@ export async function pair(relay: TestRelay, name = 'Test Mac'): Promise<DaemonC
 
 export function newJob(relay: TestRelay, prompt = 'Build it'): JobDetail {
   const project = relay.store.createProject({ name: 'demo', path: '~/Projects/demo' });
-  return relay.store.createJob({ projectId: project.id, prompt }, 'user');
+  return relay.store.createJob({ projectId: project.id, prompt, autopilot: true }, 'user');
 }
 
 export function startDaemon(config: DaemonConfig, runner: StepRunner, extra: { minBackoffMs?: number } = {}): Daemon {

@@ -1,4 +1,4 @@
-import type { AssignedStep } from '@relay/protocol/v2';
+import type { AssignedStep, UsageReport } from '@relay/protocol/v2';
 
 /**
  * Does one step's work and resolves with its output (validated by the relay),
@@ -7,4 +7,6 @@ import type { AssignedStep } from '@relay/protocol/v2';
  */
 export interface StepRunner {
   run(step: AssignedStep, signal: AbortSignal): Promise<unknown>;
+  /** Tokens the attempt used, reported with its result (read once). */
+  takeUsage?(step: AssignedStep): UsageReport | undefined;
 }

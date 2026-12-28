@@ -23,7 +23,7 @@ beforeEach(() => {
 
 function newJob(): JobDetail {
   const project = store.createProject({ name: 'cats', path: '~/Projects/cats' });
-  return store.createJob({ projectId: project.id, prompt: 'Build it' }, 'user');
+  return store.createJob({ projectId: project.id, prompt: 'Build it', autopilot: true }, 'user');
 }
 
 /** Claims the next step, starts it and finishes it with `output`. */
@@ -48,14 +48,27 @@ function expectError(fn: () => unknown, code: string): void {
 describe('migrations', () => {
   it('apply once and refuse a database newer than the code', () => {
     const fresh = openDatabase(':memory:');
-    expect(migrate(fresh)).toEqual([1, 2]);
+    expect(migrate(fresh)).toEqual([1, 2, 3]);
     expect(migrate(fresh)).toEqual([]);
     fresh.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (99, ?, 0)').run('future');
     expect(() => migrate(fresh)).toThrow(/schema version 99/);
   });
 
   it('are numbered without gaps', () => {
-    expect(loadMigrations().map((m) => m.version)).toEqual([1, 2]);
+    expect(loadMigrations().map((m) => m.version)).toEqual([1, 2, 3]);
+  });
+});
+
+describe('migration 003 (plan review)', () => {
+  it('rebuilds the jobs table without losing jobs or their steps', () => {
+    const old = openDatabase(':memory:');
+    migrate(old, loadMigrations().slice(0, 2));
+    old.exec(`INSERT INTO projects (id, name, path, created_at) VALUES ('P', 'p', '/p', 0);
+      INSERT INTO jobs (id, project_id, prompt, state, created_at, updated_at) VALUES ('01JF3Z8Q4W5X6Y7Z8A9B0C1D2E', 'P', 'x', 'done', 0, 0);
+      INSERT INTO steps (id, job_id, seq, kind, state, input, created_at) VALUES ('S', '01JF3Z8Q4W5X6Y7Z8A9B0C1D2E', 1, 'plan', 'succeeded', '{}', 0);`);
+    expect(migrate(old)).toEqual([3]);
+    expect(old.prepare('SELECT autopilot, branch FROM jobs').get()).toEqual({ autopilot: 1, branch: 'relay/8a9b0c1d2e' });
+    expect(old.prepare('SELECT COUNT(*) AS n FROM steps').get()).toEqual({ n: 1 });
   });
 });
 
@@ -158,6 +171,37 @@ describe('RelayStore', () => {
     expect(cancelled.state).toBe('cancelled');
     expect(cancelled.steps[0]!.state).toBe('cancelled');
     expectError(() => store.succeedStep(step.id, step.attempt, PLAN, 'device:mac'), 'stale_attempt');
+  });
+
+  it('waits for plan approval unless on autopilot, and records usage', () => {
+    const project = store.createProject({ name: 'cats', path: '~/Projects/my cats' });
+    const job = store.createJob({ projectId: project.id, prompt: 'Build it' }, 'user');
+    expect(job).toMatchObject({ autopilot: false, branch: `relay/${job.id.slice(-10).toLowerCase()}`, projectPath: '~/Projects/my cats', mergeCommand: null });
+
+    const plan = store.claimStep('mac', LEASE)!;
+    const usage = { model: 'claude', inputTokens: 1200, outputTokens: 300, costUsd: 0.02 };
+    const review = store.succeedStep(plan.id, plan.attempt, PLAN, 'device:mac', usage);
+    expect(review.state).toBe('plan_review');
+    expect(review.steps[0]!.usage).toEqual({ inputTokens: 1200, outputTokens: 300, costUsd: 0.02 });
+    expect(store.claimStep('mac', LEASE)).toBeUndefined(); // nothing to do until you approve
+
+    expectError(() => store.approvePlan(job.id, [], 'user'), 'conflict');
+    expect(store.approvePlan(job.id, [{ title: 'Only this', detail: '', files: [] }], 'user')).toMatchObject({
+      state: 'implementing',
+      plan: { tasks: [{ title: 'Only this' }] },
+    });
+    expect(work({})).toMatchObject({ state: 'reviewing' });
+    const done = work({ verdict: 'approve' });
+    expect(done.mergeCommand).toBe(`cd ~/'Projects/my cats' && git merge --no-ff --no-edit ${done.branch} && git branch -d ${done.branch}`);
+  });
+
+  it('plans again when you ask for changes', () => {
+    const project = store.createProject({ name: 'cats', path: '/p' });
+    const job = store.createJob({ projectId: project.id, prompt: 'Build it' }, 'user');
+    work(PLAN);
+    const again = store.requestPlanChanges(job.id, 'Fewer steps', 'user');
+    expect(again.state).toBe('queued');
+    expect(again.steps.at(-1)).toMatchObject({ kind: 'plan', state: 'queued', input: { feedback: 'Fewer steps' } });
   });
 
   it('lists newest jobs first and filters by state', () => {

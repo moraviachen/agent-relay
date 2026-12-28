@@ -48,17 +48,27 @@ export function migrate(db: Db, migrations: Migration[] = loadMigrations(), now 
     throw new Error(`Database is at schema version ${newest} but this code only knows ${migrations.length}. Update the relay.`);
   }
   const done: number[] = [];
-  for (const migration of migrations) {
-    if (applied.has(migration.version)) continue;
-    transaction(db, () => {
-      db.exec(migration.sql);
-      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
-        migration.version,
-        migration.name,
-        now(),
-      );
-    });
-    done.push(migration.version);
+  // Foreign keys are off while migrating (SQLite's recipe for rebuilding a
+  // table: otherwise dropping the old table would cascade into its children),
+  // then checked once at the end.
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    for (const migration of migrations) {
+      if (applied.has(migration.version)) continue;
+      transaction(db, () => {
+        db.exec(migration.sql);
+        db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+          migration.version,
+          migration.name,
+          now(),
+        );
+      });
+      done.push(migration.version);
+    }
+    const broken = db.prepare('PRAGMA foreign_key_check').all();
+    if (broken.length) throw new Error(`Migration left ${broken.length} broken foreign key reference(s)`);
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
   }
   return done;
 }

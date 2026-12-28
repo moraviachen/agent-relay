@@ -3,11 +3,12 @@
  */
 import { z } from 'zod';
 import { Ulid } from './envelope.js';
-import type { PlanOutput, StepInput, StepKind } from './steps.js';
+import { Task, type PlanOutput, type StepInput, type StepKind } from './steps.js';
 
 export const JOB_STATES = [
   'queued', //          waiting for its plan step to start
   'planning',
+  'plan_review', //     the plan is ready and waits for you to approve or change it
   'implementing',
   'reviewing',
   'needs_approval', //  an agent is waiting for you to allow or deny a tool
@@ -33,8 +34,22 @@ export type CreateProjectBody = z.infer<typeof CreateProjectBody>;
 export const CreateJobBody = z.object({
   projectId: Ulid,
   prompt: z.string().trim().min(1).max(20_000),
+  /** Skip plan review: implement as soon as the plan is ready. */
+  autopilot: z.boolean().default(false),
 });
 export type CreateJobBody = z.infer<typeof CreateJobBody>;
+
+/** Approve the plan, optionally with your edits to its tasks. */
+export const ApprovePlanBody = z.object({
+  tasks: z.array(Task).min(1).max(20).optional(),
+});
+export type ApprovePlanBody = z.infer<typeof ApprovePlanBody>;
+
+/** Send the plan back to Claude with what to change. */
+export const RequestPlanChangesBody = z.object({
+  feedback: z.string().trim().min(1).max(8000),
+});
+export type RequestPlanChangesBody = z.infer<typeof RequestPlanChangesBody>;
 
 export const ListJobsQuery = z.object({
   state: z.enum(JOB_STATES).optional(),
@@ -64,6 +79,8 @@ export interface StepView {
   input: StepInput;
   output: unknown;
   error: string | null;
+  /** Tokens and estimated cost of every attempt so far. */
+  usage: StepUsage | null;
   leaseDeviceId: string | null;
   leaseExpiresAt: number | null;
   createdAt: number;
@@ -71,11 +88,21 @@ export interface StepView {
   finishedAt: number | null;
 }
 
+export interface StepUsage {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+}
+
 export interface JobView {
   id: string;
   projectId: string;
   prompt: string;
   state: JobState;
+  /** false: the job stops at plan_review until you approve the plan. */
+  autopilot: boolean;
+  /** Git branch on the Mac that collects the job's commits. */
+  branch: string;
   /** While `needs_approval`, the state to return to. */
   pausedFrom: JobState | null;
   reworkCount: number;
@@ -91,6 +118,9 @@ export interface JobView {
 
 export interface JobDetail extends JobView {
   steps: StepView[];
+  projectPath: string;
+  /** Once done: the command that merges the work into your current branch. */
+  mergeCommand: string | null;
 }
 
 /** One row of the relay's append-only event log, streamed over SSE. */
