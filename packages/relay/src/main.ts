@@ -5,27 +5,44 @@ import { createRelay } from './app.js';
 import { openDatabase } from './db/database.js';
 import { migrate } from './db/migrate.js';
 
-// Local default is loopback; on Fly.io set HOST=0.0.0.0 (milestone 5).
-const host = process.env.HOST ?? '127.0.0.1';
-const port = Number(process.env.PORT ?? 8080);
-const dataDir = resolve(process.env.RELAY_DATA_DIR ?? '.relay-data');
-const ms = (name: string) => (process.env[name] ? Number(process.env[name]) : undefined);
+// Local default is loopback; on Fly.io set HOST=0.0.0.0.
+const env = process.env;
+const production = env.NODE_ENV === 'production';
+const host = env.HOST ?? '127.0.0.1';
+const port = Number(env.PORT ?? 8080);
+const dataDir = resolve(env.RELAY_DATA_DIR ?? '.relay-data');
+const ms = (name: string) => (env[name] ? Number(env[name]) : undefined);
 
 const db = openDatabase(join(dataDir, 'relay.db'));
 const applied = migrate(db);
 
+// The dev token: always from RELAY_DEV_TOKEN in production (or none at all);
+// locally, made once and kept in .relay-data/dev-token.
 const tokenFile = join(dataDir, 'dev-token');
-const devToken = process.env.RELAY_DEV_TOKEN ?? readOrCreateToken(tokenFile);
+const devToken = env.RELAY_DEV_TOKEN ?? (production ? undefined : readOrCreateToken(tokenFile));
+
+const github =
+  env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET
+    ? {
+        clientId: env.GITHUB_CLIENT_ID,
+        clientSecret: env.GITHUB_CLIENT_SECRET,
+        allowedIds: (env.ALLOWED_GITHUB_IDS ?? '').split(',').map((id) => Number(id.trim())).filter(Number.isInteger),
+      }
+    : undefined;
 
 const { app } = createRelay({
   db,
-  devToken,
-  devEndpoints: process.env.RELAY_DEV_ENDPOINTS === '1',
+  auth: { devToken, github, publicUrl: env.PUBLIC_URL },
+  devEndpoints: env.RELAY_DEV_ENDPOINTS === '1',
   logger: true,
+  trustProxy: env.TRUST_PROXY === '1',
   hub: { leaseMs: ms('RELAY_LEASE_MS'), heartbeatMs: ms('RELAY_HEARTBEAT_MS'), tickMs: ms('RELAY_TICK_MS') },
 });
 if (applied.length) app.log.info(`Applied migrations ${applied.join(', ')}`);
-if (!process.env.RELAY_DEV_TOKEN) app.log.info(`Dev token is in ${tokenFile}`);
+if (devToken && !env.RELAY_DEV_TOKEN) app.log.info(`Dev token is in ${tokenFile}`);
+if (github) app.log.info(`GitHub sign-in on for ${github.allowedIds.length} account(s)`);
+else app.log.info('GitHub sign-in off (set GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, ALLOWED_GITHUB_IDS, PUBLIC_URL)');
+if (production && github && !github.allowedIds.length) app.log.warn('ALLOWED_GITHUB_IDS is empty: nobody can sign in');
 
 app.listen({ host, port }).catch((error: unknown) => {
   app.log.error(error);

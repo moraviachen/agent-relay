@@ -20,8 +20,9 @@ import {
   type StepResult,
 } from '@relay/protocol/v2';
 import WebSocket from 'ws';
+import { RateLimitedError, type ToolRequest } from './converse.js';
 import { signMessage } from './keys.js';
-import type { StepRunner } from './runners/types.js';
+import type { StepContext, StepRunner } from './runners/types.js';
 
 export interface DaemonOptions {
   relayUrl: string;
@@ -35,7 +36,10 @@ export interface DaemonOptions {
   log?: (message: string) => void;
 }
 
-type Report = Extract<DaemonMessage, { type: 'step_started' | 'step_result' }>;
+type Report = Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' }>;
+
+/** How long the daemon waits for your answer itself (the relay denies at 30 minutes). */
+const ASK_TIMEOUT_MS = 31 * 60_000;
 
 /** Close codes after which retrying can't help. */
 const FATAL = new Set<number>([CLOSE.unauthorized, CLOSE.versionMismatch, CLOSE.replaced]);
@@ -53,6 +57,8 @@ export class Daemon extends EventEmitter {
   private readonly running = new Map<string, { attempt: number; controller: AbortController }>();
   /** `stepId:attempt` already taken, so a repeated assignment is ignored. */
   private readonly taken = new Set<string>();
+  /** Tool requests waiting for your answer, by request id. */
+  private readonly asking = new Map<string, (answer: { allow: boolean; message?: string }) => void>();
 
   constructor(private readonly options: DaemonOptions) {
     super();
@@ -150,6 +156,12 @@ export class Daemon extends EventEmitter {
         return this.assigned(message.payload);
       case 'cancel_step':
         return this.cancelled(message.payload);
+      case 'approval_decision': {
+        const resolve = this.asking.get(message.payload.requestId);
+        this.asking.delete(message.payload.requestId);
+        resolve?.({ allow: message.payload.decision === 'allow', message: message.payload.message });
+        return;
+      }
       case 'ack':
         return this.acknowledged(message.payload);
     }
@@ -176,7 +188,8 @@ export class Daemon extends EventEmitter {
       const report = this.options.runner.takeUsage?.(step);
       return report ? { usage: report } : {};
     };
-    this.options.runner.run(step, controller.signal).then(
+    const context: StepContext = { ask: (request) => this.ask(step, request, controller.signal) };
+    this.options.runner.run(step, controller.signal, context).then(
       (output) => done({ stepId: step.stepId, attempt: step.attempt, outcome: 'succeeded', output, ...usage() }),
       (error: unknown) =>
         done({
@@ -185,8 +198,35 @@ export class Daemon extends EventEmitter {
           outcome: 'failed',
           error: ((error instanceof Error ? error.message : String(error)) || 'step failed').slice(0, 4000),
           ...usage(),
+          ...(error instanceof RateLimitedError ? { retryAt: error.retryAt } : {}),
         }),
     );
+  }
+
+  /** Sends a tool request to the relay and waits for your answer. */
+  private ask(step: AssignedStep, request: ToolRequest, signal: AbortSignal): Promise<{ allow: boolean; message?: string }> {
+    const requestId = ulid();
+    return new Promise((resolve) => {
+      const finish = (answer: { allow: boolean; message?: string }) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        this.asking.delete(requestId);
+        resolve(answer);
+      };
+      const onAbort = () => finish({ allow: false, message: 'The step was stopped.' });
+      const timer = setTimeout(() => finish({ allow: false, message: 'Nobody answered in time.' }), ASK_TIMEOUT_MS);
+      signal.addEventListener('abort', onAbort);
+      this.asking.set(requestId, finish);
+      this.emit('asking', step, request);
+      this.report('approval_request', {
+        stepId: step.stepId,
+        attempt: step.attempt,
+        requestId,
+        tool: request.tool,
+        input: JSON.parse(JSON.stringify(request.input ?? null)),
+        reason: request.reason.slice(0, 1000),
+      });
+    });
   }
 
   private cancelled({ stepId, attempt, reason }: RunningStep & { reason: string }): void {

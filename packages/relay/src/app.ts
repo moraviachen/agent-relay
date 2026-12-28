@@ -1,25 +1,32 @@
+import helmet from '@fastify/helmet';
+import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import { DAEMON_PROTOCOL_VERSION } from '@relay/protocol/v2';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Db } from './db/database.js';
 import { DaemonHub, type HubOptions } from './hub/DaemonHub.js';
-import { registerDevTokenAuth } from './http/auth.js';
+import { registerAuth, type AuthOptions } from './http/auth.js';
 import { registerErrorHandler } from './http/errors.js';
 import { registerDevRoutes } from './http/routes/dev.js';
 import { PAIR_ROUTE, registerDeviceRoutes } from './http/routes/devices.js';
 import { registerEventRoutes } from './http/routes/events.js';
 import { registerJobRoutes } from './http/routes/jobs.js';
+import { AuthStore } from './store/AuthStore.js';
 import { DeviceStore } from './store/DeviceStore.js';
 import { RelayStore } from './store/RelayStore.js';
 
 export interface RelayOptions {
   /** An open, migrated database. */
   db: Db;
-  /** Bearer token for /api (milestone 2 stand-in for sign-in). */
-  devToken: string;
+  /** Shorthand for auth.devToken: a bearer token for scripts and curl. */
+  devToken?: string;
+  /** Sign-in: GitHub OAuth, the public URL, the dev token. */
+  auth?: AuthOptions;
   /** Register /api/dev/* so you can act as a daemon with curl. */
   devEndpoints?: boolean;
   logger?: boolean;
+  /** Behind a proxy (Fly.io): take the client's address from X-Forwarded-For. */
+  trustProxy?: boolean;
   /** SSE keep-alive interval; tests shorten it. */
   sseHeartbeatMs?: number;
   /** Lease and heartbeat timings; tests shorten them. */
@@ -30,6 +37,7 @@ export interface Relay {
   app: FastifyInstance;
   store: RelayStore;
   devices: DeviceStore;
+  auth: AuthStore;
   hub: DaemonHub;
 }
 
@@ -38,26 +46,46 @@ export interface Relay {
  * The hub's timers start when the app is ready and stop when it closes.
  */
 export function createRelay(options: RelayOptions): Relay {
-  const app = Fastify({ logger: options.logger ?? false });
+  const app = Fastify({ logger: options.logger ?? false, trustProxy: options.trustProxy ?? false });
   const store = new RelayStore(options.db);
   const devices = new DeviceStore(options.db);
+  const auth = new AuthStore(options.db);
   const hub = new DaemonHub(store, devices, app.log, options.hub);
+  const authOptions: AuthOptions = { devToken: options.devToken, ...options.auth, publicRoutes: [PAIR_ROUTE] };
+  const secure = authOptions.publicUrl?.startsWith('https://') ?? false;
 
   registerErrorHandler(app);
-  registerDevTokenAuth(app, options.devToken, [PAIR_ROUTE]);
-
-  app.get('/healthz', async () => ({ ok: true, daemonProtocol: DAEMON_PROTOCOL_VERSION }));
-  registerJobRoutes(app, store);
-  registerDeviceRoutes(app, devices, hub);
-  registerEventRoutes(app, store, options.sseHeartbeatMs);
-  if (options.devEndpoints) registerDevRoutes(app, store);
-
+  void app.register(helmet, {
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:', 'blob:'],
+        connectSrc: ["'self'"],
+        frameAncestors: ["'none'"],
+        formAction: ["'self'"],
+        baseUri: ["'self'"],
+        objectSrc: ["'none'"],
+        upgradeInsecureRequests: secure ? [] : null,
+      },
+    },
+    strictTransportSecurity: secure ? { maxAge: 31_536_000 } : false,
+  });
+  void app.register(rateLimit, { global: false });
   void app.register(websocket, { options: { maxPayload: 1024 * 1024 } });
+
   void app.register(async (scope) => {
+    scope.get('/healthz', async () => ({ ok: true, daemonProtocol: DAEMON_PROTOCOL_VERSION }));
+    registerAuth(scope, auth, authOptions);
+    registerJobRoutes(scope, store);
+    registerDeviceRoutes(scope, devices, hub);
+    registerEventRoutes(scope, store, options.sseHeartbeatMs);
+    if (options.devEndpoints) registerDevRoutes(scope, store);
     scope.get('/daemon', { websocket: true }, (socket) => hub.accept(socket));
   });
 
   app.addHook('onReady', async () => hub.start());
   app.addHook('preClose', async () => hub.stop());
-  return { app, store, devices, hub };
+  return { app, store, devices, auth, hub };
 }

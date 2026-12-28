@@ -45,6 +45,14 @@ export const ApprovePlanBody = z.object({
 });
 export type ApprovePlanBody = z.infer<typeof ApprovePlanBody>;
 
+/** Your answer to an agent's tool request. */
+export const DecideApprovalBody = z.object({
+  decision: z.enum(['allow', 'deny']),
+  /** Told to the agent with a denial, e.g. "use npm run test:unit instead". */
+  message: z.string().trim().max(1000).optional(),
+});
+export type DecideApprovalBody = z.infer<typeof DecideApprovalBody>;
+
 /** Send the plan back to Claude with what to change. */
 export const RequestPlanChangesBody = z.object({
   feedback: z.string().trim().min(1).max(8000),
@@ -81,6 +89,8 @@ export interface StepView {
   error: string | null;
   /** Tokens and estimated cost of every attempt so far. */
   usage: StepUsage | null;
+  /** Waiting to retry until then (Claude's usage limit was reached). */
+  notBefore: number | null;
   leaseDeviceId: string | null;
   leaseExpiresAt: number | null;
   createdAt: number;
@@ -116,8 +126,27 @@ export interface JobView {
   updatedAt: number;
 }
 
+export interface ApprovalView {
+  id: string;
+  jobId: string;
+  stepId: string;
+  attempt: number;
+  tool: string;
+  input: unknown;
+  /** Why the Mac's rules asked you. */
+  reason: string;
+  /** null while waiting for your answer. */
+  decision: 'allow' | 'deny' | null;
+  /** Your message to the agent, or why it was denied without you (timeout, step ended). */
+  note: string | null;
+  decidedBy: string | null;
+  createdAt: number;
+  decidedAt: number | null;
+}
+
 export interface JobDetail extends JobView {
   steps: StepView[];
+  approvals: ApprovalView[];
   projectPath: string;
   /** Once done: the command that merges the work into your current branch. */
   mergeCommand: string | null;
@@ -126,4 +155,5 @@ export interface JobDetail extends JobView {
 /** One row of the relay's append-only event log, streamed over SSE. */
 export type RelayEventV2 =
   | { seq: number; type: 'job.upsert'; at: number; actor: string; job: JobView }
-  | { seq: number; type: 'step.upsert'; at: number; actor: string; step: StepView };
+  | { seq: number; type: 'step.upsert'; at: number; actor: string; step: StepView }
+  | { seq: number; type: 'approval.upsert'; at: number; actor: string; approval: ApprovalView };

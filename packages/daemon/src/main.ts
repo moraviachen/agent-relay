@@ -72,6 +72,9 @@ switch (command) {
     const daemon = new Daemon({ ...config, runner });
     daemon.on('ready', () => console.log(`[daemon] connected to ${config.relayUrl}`));
     daemon.on('assigned', (step) => console.log(`[daemon] ${step.kind} step ${step.stepId} (attempt ${step.attempt})`));
+    daemon.on('asking', (step, request) =>
+      console.log(`[daemon] ${step.kind} step wants ${request.tool} ${JSON.stringify(request.input).slice(0, 120)}: waiting for your answer`),
+    );
     daemon.on('fatal', () => process.exit(1));
     daemon.start();
     for (const signal of ['SIGINT', 'SIGTERM'] as const) {

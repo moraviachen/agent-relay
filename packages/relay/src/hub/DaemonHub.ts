@@ -18,6 +18,7 @@ import {
   DAEMON_SIGNATURE_PREFIX,
   DaemonMessage,
   ulid,
+  type ApprovalView,
   type AssignedStep,
   type RunningStep,
   type ServerMessage,
@@ -38,6 +39,8 @@ export interface HubOptions {
   helloTimeoutMs: number;
   /** Handled message ids are kept this long. */
   inboxRetentionMs: number;
+  /** A tool request nobody answers is denied after this long. */
+  approvalTimeoutMs: number;
 }
 
 export const DEFAULT_HUB_OPTIONS: HubOptions = {
@@ -46,6 +49,7 @@ export const DEFAULT_HUB_OPTIONS: HubOptions = {
   tickMs: 5_000,
   helloTimeoutMs: 10_000,
   inboxRetentionMs: 7 * 24 * 3_600_000,
+  approvalTimeoutMs: 30 * 60_000,
 };
 
 interface Logger {
@@ -77,6 +81,7 @@ export class DaemonHub {
     if (this.timer) return;
     this.unsubscribe = this.store.subscribe((event) => {
       if (event.type === 'step.upsert' && event.step.state === 'queued') this.scheduleDispatch();
+      if (event.type === 'approval.upsert' && event.approval.decision) this.forwardDecision(event.approval);
     });
     this.timer = setInterval(() => this.tick(), this.options.tickMs);
     this.timer.unref();
@@ -111,6 +116,8 @@ export class DaemonHub {
         if (Date.now() - connection.lastSeen > silentFor) connection.close(CLOSE.timeout, 'no heartbeat');
       }
       this.store.pruneInbox(this.options.inboxRetentionMs);
+      const unanswered = this.store.expireApprovals(this.options.approvalTimeoutMs);
+      if (unanswered) this.log.info(`${unanswered} tool request(s) denied: nobody answered`);
       this.dispatchAll();
     } catch (error) {
       this.log.error(error);
@@ -148,6 +155,10 @@ export class DaemonHub {
       if (!known.has(`${step.id}:${step.attempt}`)) this.attempt(() => this.store.failStep(step.id, step.attempt, 'the daemon reconnected without this step', `device:${deviceId}`));
     }
     this.renew(connection, running);
+    // Answers given while the daemon was away (it ignores ones it already has).
+    for (const { stepId, attempt } of running) {
+      for (const approval of this.store.decidedApprovals(stepId, attempt)) this.sendDecision(connection, approval);
+    }
     this.log.info(`daemon ${deviceId} connected (${running.length} step(s) still running)`);
     this.dispatch(connection);
   }
@@ -159,15 +170,16 @@ export class DaemonHub {
   }
 
   /** @internal */
-  handle(connection: DaemonConnection, message: Extract<DaemonMessage, { type: 'step_started' | 'step_result' }>): void {
+  handle(connection: DaemonConnection, message: Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' }>): void {
     const deviceId = connection.deviceId!;
     const actor = `device:${deviceId}`;
     const outcome = this.store.handleOnce(deviceId, message.id, () => {
+      if (message.type === 'approval_request') return void this.store.requestApproval(message.payload, actor);
       const { stepId, attempt } = message.payload;
       if (message.type === 'step_started') return void this.store.startStep(stepId, attempt, actor);
       const result = message.payload;
       if (result.outcome === 'succeeded') return void this.store.succeedStep(stepId, attempt, result.output, actor, result.usage);
-      return void this.store.failStep(stepId, attempt, result.error, actor, result.usage);
+      return void this.store.failStep(stepId, attempt, result.error, actor, result.usage, result.retryAt);
     });
     connection.send({
       type: 'ack',
@@ -190,6 +202,27 @@ export class DaemonHub {
   }
 
   // --- Internals --------------------------------------------------------------
+
+  private forwardDecision(approval: ApprovalView): void {
+    const lease = this.store.leaseOf(approval.stepId);
+    if (!lease || lease.attempt !== approval.attempt) return;
+    const connection = this.live.get(lease.deviceId);
+    if (connection) this.sendDecision(connection, approval);
+  }
+
+  private sendDecision(connection: DaemonConnection, approval: ApprovalView): void {
+    if (!approval.decision) return;
+    connection.send({
+      type: 'approval_decision',
+      payload: {
+        stepId: approval.stepId,
+        attempt: approval.attempt,
+        requestId: approval.id,
+        decision: approval.decision,
+        ...(approval.note ? { message: approval.note } : {}),
+      },
+    });
+  }
 
   private renew(connection: DaemonConnection, running: RunningStep[]): void {
     for (const { stepId, attempt } of running) {
@@ -317,6 +350,7 @@ class DaemonConnection {
           return this.hub.heartbeat(this, message.payload.running);
         case 'step_started':
         case 'step_result':
+        case 'approval_request':
           return this.hub.handle(this, message);
       }
     } catch (error) {

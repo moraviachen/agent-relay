@@ -48,14 +48,14 @@ function expectError(fn: () => unknown, code: string): void {
 describe('migrations', () => {
   it('apply once and refuse a database newer than the code', () => {
     const fresh = openDatabase(':memory:');
-    expect(migrate(fresh)).toEqual([1, 2, 3]);
+    expect(migrate(fresh)).toEqual([1, 2, 3, 4]);
     expect(migrate(fresh)).toEqual([]);
     fresh.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (99, ?, 0)').run('future');
     expect(() => migrate(fresh)).toThrow(/schema version 99/);
   });
 
   it('are numbered without gaps', () => {
-    expect(loadMigrations().map((m) => m.version)).toEqual([1, 2, 3]);
+    expect(loadMigrations().map((m) => m.version)).toEqual([1, 2, 3, 4]);
   });
 });
 
@@ -66,7 +66,7 @@ describe('migration 003 (plan review)', () => {
     old.exec(`INSERT INTO projects (id, name, path, created_at) VALUES ('P', 'p', '/p', 0);
       INSERT INTO jobs (id, project_id, prompt, state, created_at, updated_at) VALUES ('01JF3Z8Q4W5X6Y7Z8A9B0C1D2E', 'P', 'x', 'done', 0, 0);
       INSERT INTO steps (id, job_id, seq, kind, state, input, created_at) VALUES ('S', '01JF3Z8Q4W5X6Y7Z8A9B0C1D2E', 1, 'plan', 'succeeded', '{}', 0);`);
-    expect(migrate(old)).toEqual([3]);
+    expect(migrate(old)).toEqual([3, 4]);
     expect(old.prepare('SELECT autopilot, branch FROM jobs').get()).toEqual({ autopilot: 1, branch: 'relay/8a9b0c1d2e' });
     expect(old.prepare('SELECT COUNT(*) AS n FROM steps').get()).toEqual({ n: 1 });
   });
@@ -202,6 +202,51 @@ describe('RelayStore', () => {
     const again = store.requestPlanChanges(job.id, 'Fewer steps', 'user');
     expect(again.state).toBe('queued');
     expect(again.steps.at(-1)).toMatchObject({ kind: 'plan', state: 'queued', input: { feedback: 'Fewer steps' } });
+  });
+
+  it('pauses for a tool request until you answer it', () => {
+    const job = newJob();
+    const step = store.claimStep('mac', LEASE)!;
+    store.startStep(step.id, 1, 'device:mac');
+    const request = { stepId: step.id, attempt: 1, requestId: '01JF3Z8Q4W5X6Y7Z8A9B0C1D2E', tool: 'Bash', input: { command: 'make' }, reason: 'not a read-only command' };
+    expect(store.requestApproval(request, 'device:mac')).toMatchObject({ decision: null, tool: 'Bash' });
+    store.requestApproval(request, 'device:mac'); // a resend changes nothing
+    expect(store.getJob(job.id)).toMatchObject({ state: 'needs_approval', pausedFrom: 'planning', approvals: [{ id: request.requestId }] });
+
+    const answered = store.decideApproval(job.id, request.requestId, 'allow', undefined, 'user');
+    expect(answered).toMatchObject({ state: 'planning', approvals: [{ decision: 'allow', decidedBy: 'user' }] });
+    expectError(() => store.decideApproval(job.id, request.requestId, 'deny', undefined, 'user'), 'conflict');
+    expect(heard.some((e) => e.type === 'approval.upsert' && e.approval.decision === 'allow')).toBe(true);
+    expect(store.decidedApprovals(step.id, 1)).toHaveLength(1);
+  });
+
+  it('denies a request nobody answers, and drops requests of an attempt that ended', () => {
+    const job = newJob();
+    const step = store.claimStep('mac', LEASE)!;
+    store.startStep(step.id, 1, 'device:mac');
+    store.requestApproval({ stepId: step.id, attempt: 1, requestId: '01JF3Z8Q4W5X6Y7Z8A9B0C1D2A', tool: 'Bash', input: {}, reason: 'r' }, 'device:mac');
+    clock += 31 * 60_000;
+    store.renewLease(step.id, 1, LEASE);
+    expect(store.expireApprovals(30 * 60_000)).toBe(1);
+    expect(store.getJob(job.id)).toMatchObject({ state: 'planning', approvals: [{ decision: 'deny', decidedBy: 'system', note: expect.stringContaining('30 minutes') }] });
+
+    store.requestApproval({ stepId: step.id, attempt: 1, requestId: '01JF3Z8Q4W5X6Y7Z8A9B0C1D2B', tool: 'Bash', input: {}, reason: 'r' }, 'device:mac');
+    store.failStep(step.id, 1, 'crashed', 'device:mac');
+    const after = store.getJob(job.id)!;
+    expect(after.state).toBe('planning'); // retried, and no longer waiting
+    expect(after.approvals[1]).toMatchObject({ decision: 'deny', note: 'The step ended before an answer.' });
+    expect(() => store.decideApproval(job.id, '01JF3Z8Q4W5X6Y7Z8A9B0C1D2B', 'allow', undefined, 'user')).toThrow();
+  });
+
+  it('waits out a usage limit without using up an attempt', () => {
+    const job = newJob();
+    const step = store.claimStep('mac', LEASE)!;
+    const retryAt = clock + 60_000;
+    store.failStep(step.id, 1, 'usage limit', 'device:mac', undefined, retryAt);
+    expect(store.getJob(job.id)!.steps[0]).toMatchObject({ state: 'queued', attempt: 1, maxAttempts: 4, notBefore: retryAt });
+    expect(store.claimStep('mac', LEASE)).toBeUndefined();
+    clock = retryAt;
+    expect(store.claimStep('mac', LEASE)).toMatchObject({ attempt: 2, notBefore: null });
   });
 
   it('lists newest jobs first and filters by state', () => {

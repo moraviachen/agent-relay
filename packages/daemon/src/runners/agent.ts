@@ -16,7 +16,7 @@ import { git } from '../git.js';
 import { implementPolicy, planPolicy, reviewPolicy } from '../policy.js';
 import { implementPrompt, parseJsonAnswer, planPrompt, reviewPrompt } from '../prompts.js';
 import { addWorktree, commitAndAdvance, ensureBranch, resolveProject } from '../workspace.js';
-import type { StepRunner } from './types.js';
+import type { StepContext, StepRunner } from './types.js';
 
 export interface AgentRunnerOptions {
   planner: AgentProfile;
@@ -40,7 +40,7 @@ export class AgentRunner implements StepRunner {
 
   constructor(private readonly options: AgentRunnerOptions) {}
 
-  async run(step: AssignedStep, signal: AbortSignal): Promise<unknown> {
+  async run(step: AssignedStep, signal: AbortSignal, context?: StepContext): Promise<unknown> {
     const repo = await resolveProject(step.projectPath, this.options.allowedWorkdirs);
     const { tip, base } = await ensureBranch(repo, step.branch);
     const worktree = await addWorktree(repo, this.options.worktreeRoot, [step.jobId, `${step.stepId}-${step.attempt}`], tip);
@@ -52,6 +52,7 @@ export class AgentRunner implements StepRunner {
         signal,
         timeoutMs: this.options.stepTimeoutMs,
         onTranscript: (transcript) => this.saveTranscript(step, transcript),
+        ask: context?.ask,
       });
       this.record(step, profile, conversation);
       return conversation;

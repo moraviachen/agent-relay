@@ -5,6 +5,7 @@
  * the transaction commits, so nobody sees a change that was rolled back.
  */
 import type {
+  ApprovalView,
   CreateJobBody,
   CreateProjectBody,
   JobDetail,
@@ -85,7 +86,25 @@ interface StepRow {
   created_at: number;
   started_at: number | null;
   finished_at: number | null;
+  not_before: number | null;
 }
+
+interface ApprovalRow {
+  id: string;
+  step_id: string;
+  attempt: number;
+  tool: string;
+  input: string;
+  reason: string;
+  decision: 'allow' | 'deny' | null;
+  note: string | null;
+  decided_by: string | null;
+  created_at: number;
+  decided_at: number | null;
+  job_id: string;
+}
+
+const APPROVAL_SELECT = 'SELECT a.*, s.job_id FROM approvals a JOIN steps s ON s.id = a.step_id';
 
 const OPEN_STEP_STATES = "('queued','leased','running')";
 
@@ -191,16 +210,18 @@ export class RelayStore {
       const row = this.db
         .prepare(
           `UPDATE steps
-              SET state = 'leased', attempt = attempt + 1, lease_device_id = ?, lease_expires_at = ?, error = NULL
+              SET state = 'leased', attempt = attempt + 1, lease_device_id = ?, lease_expires_at = ?,
+                  error = NULL, not_before = NULL
             WHERE id = (
               SELECT s.id FROM steps s JOIN jobs j ON j.id = s.job_id
                WHERE s.state = 'queued'
+                 AND (s.not_before IS NULL OR s.not_before <= ?)
                  AND j.state NOT IN ('needs_approval','done','failed','cancelled')
                ORDER BY s.created_at, s.seq
                LIMIT 1)
             RETURNING *`,
         )
-        .get(deviceId, now + leaseMs) as unknown as StepRow | undefined;
+        .get(deviceId, now + leaseMs, now) as unknown as StepRow | undefined;
       if (!row) return undefined;
       this.emitStep(row, `device:${deviceId}`);
       return this.view(row);
@@ -248,13 +269,91 @@ export class RelayStore {
     });
   }
 
-  failStep(stepId: string, attempt: number, error: string, actor: string, usage?: UsageReport): JobDetail {
+  /**
+   * Records a failed attempt. With `retryAt` (Claude's usage limit was hit),
+   * the attempt doesn't count: the step waits until then and tries again.
+   */
+  failStep(stepId: string, attempt: number, error: string, actor: string, usage?: UsageReport, retryAt?: number): JobDetail {
     return this.write(() => {
-      const step = this.fencedStep(stepId, attempt);
+      let step = this.fencedStep(stepId, attempt);
       if (usage) this.recordUsage(step, usage);
+      if (retryAt !== undefined) {
+        step = this.db
+          .prepare('UPDATE steps SET max_attempts = max_attempts + 1 WHERE id = ? RETURNING *')
+          .get(step.id) as unknown as StepRow;
+      }
       this.failAttempt(step, error, actor);
+      if (retryAt !== undefined) {
+        const row = this.db
+          .prepare(`UPDATE steps SET not_before = ? WHERE id = ? AND state = 'queued' RETURNING *`)
+          .get(Math.max(retryAt, this.now()), step.id) as unknown as StepRow | undefined;
+        if (row) this.emitStep(row, actor);
+      }
       return this.detail(step.job_id);
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Approvals: an agent asked for a tool the Mac's rules don't allow alone.
+  // -------------------------------------------------------------------------
+
+  /** Records a request and pauses the job in needs_approval. Repeats of the same id change nothing. */
+  requestApproval(
+    request: { stepId: string; attempt: number; requestId: string; tool: string; input: unknown; reason: string },
+    actor: string,
+  ): ApprovalView {
+    return this.write(() => {
+      const existing = this.approvalRow(request.requestId);
+      if (existing) return approvalView(existing);
+      const step = this.fencedStep(request.stepId, request.attempt);
+      this.db
+        .prepare(
+          `INSERT INTO approvals (id, step_id, attempt, tool, input, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(request.requestId, step.id, step.attempt, request.tool, JSON.stringify(request.input ?? null), request.reason, this.now());
+      const job = this.requireJob(step.job_id);
+      if (job.state !== 'needs_approval') this.apply(job, { type: 'approval_requested' }, actor, step);
+      const row = this.approvalRow(request.requestId)!;
+      this.emitApproval(row, actor);
+      return approvalView(row);
+    });
+  }
+
+  /** Your answer. The job goes back to work once nothing else is waiting. */
+  decideApproval(jobId: string, approvalId: string, decision: 'allow' | 'deny', note: string | undefined, actor: string): JobDetail {
+    return this.write(() => {
+      const approval = this.approvalRow(approvalId);
+      if (!approval || approval.job_id !== jobId) throw new StoreError('not_found', `no approval ${approvalId} in job ${jobId}`);
+      if (approval.decision) throw new StoreError('conflict', `already answered (${approval.decision})`);
+      const step = this.requireStep(approval.step_id);
+      if (step.attempt !== approval.attempt || step.state !== 'running') {
+        throw new StoreError('conflict', 'the step that asked is no longer running');
+      }
+      this.settleApproval(approval, decision, note ?? null, actor);
+      return this.detail(jobId);
+    });
+  }
+
+  /** Denies requests nobody answered in time. Returns how many. */
+  expireApprovals(maxWaitMs: number): number {
+    const stale = this.db
+      .prepare(`${APPROVAL_SELECT} WHERE a.decision IS NULL AND a.created_at <= ?`)
+      .all(this.now() - maxWaitMs) as unknown as ApprovalRow[];
+    for (const approval of stale) {
+      this.write(() =>
+        this.settleApproval(approval, 'deny', `Nobody answered within ${Math.round(maxWaitMs / 60_000)} minutes.`, 'system'),
+      );
+    }
+    return stale.length;
+  }
+
+  /** Decided approvals of one attempt, to send again to a reconnecting daemon. */
+  decidedApprovals(stepId: string, attempt: number): ApprovalView[] {
+    return (
+      this.db
+        .prepare(`${APPROVAL_SELECT} WHERE a.step_id = ? AND a.attempt = ? AND a.decision IS NOT NULL ORDER BY a.created_at`)
+        .all(stepId, attempt) as unknown as ApprovalRow[]
+    ).map(approvalView);
   }
 
   /** Treats every lease that has run out as a failed attempt. Returns how many expired. */
@@ -280,6 +379,14 @@ export class RelayStore {
       .prepare(`SELECT * FROM steps WHERE lease_device_id = ? AND state IN ('leased','running') ORDER BY created_at`)
       .all(deviceId) as unknown as StepRow[];
     return rows.map((row) => this.view(row));
+  }
+
+  /** Who holds a step's lease right now, if anyone. */
+  leaseOf(stepId: string): { deviceId: string; attempt: number } | undefined {
+    const row = this.db
+      .prepare(`SELECT lease_device_id, attempt FROM steps WHERE id = ? AND state IN ('leased','running')`)
+      .get(stepId) as { lease_device_id: string | null; attempt: number } | undefined;
+    return row?.lease_device_id ? { deviceId: row.lease_device_id, attempt: row.attempt } : undefined;
   }
 
   /** The Mac folder a job works in, and its branch. */
@@ -409,6 +516,7 @@ export class RelayStore {
       }
       case 'retry_step': {
         if (!step) throw new Error('retry_step needs a step');
+        this.closeApprovals(step.id, actor);
         const row = this.db
           .prepare(
             `UPDATE steps SET state = 'queued', lease_device_id = NULL, lease_expires_at = NULL,
@@ -421,6 +529,7 @@ export class RelayStore {
       }
       case 'fail_step':
         if (!step) throw new Error('fail_step needs a step');
+        this.closeApprovals(step.id, actor);
         this.finishStep(step, 'failed', { output: null, error: command.error }, actor);
         return;
       case 'cancel_open_steps': {
@@ -430,10 +539,46 @@ export class RelayStore {
               WHERE job_id = ? AND state IN ${OPEN_STEP_STATES} RETURNING *`,
           )
           .all(now, jobId) as unknown as StepRow[];
-        for (const row of rows) this.emitStep(row, actor);
+        for (const row of rows) {
+          this.closeApprovals(row.id, actor);
+          this.emitStep(row, actor);
+        }
         return;
       }
     }
+  }
+
+  private approvalRow(id: string): ApprovalRow | undefined {
+    return this.db.prepare(`${APPROVAL_SELECT} WHERE a.id = ?`).get(id) as unknown as ApprovalRow | undefined;
+  }
+
+  private settleApproval(approval: ApprovalRow, decision: 'allow' | 'deny', note: string | null, actor: string): void {
+    this.db
+      .prepare('UPDATE approvals SET decision = ?, note = ?, decided_by = ?, decided_at = ? WHERE id = ?')
+      .run(decision, note, actor, this.now(), approval.id);
+    this.emitApproval(this.approvalRow(approval.id)!, actor);
+    const job = this.requireJob(approval.job_id);
+    const stillWaiting = this.db
+      .prepare(`${APPROVAL_SELECT} WHERE s.job_id = ? AND a.decision IS NULL`)
+      .all(approval.job_id).length;
+    if (job.state === 'needs_approval' && !stillWaiting) this.apply(job, { type: 'approval_resolved' }, actor);
+  }
+
+  /** A step's attempt ended: whatever it was still asking about is moot. */
+  private closeApprovals(stepId: string, actor: string): void {
+    const open = this.db
+      .prepare(`${APPROVAL_SELECT} WHERE a.step_id = ? AND a.decision IS NULL`)
+      .all(stepId) as unknown as ApprovalRow[];
+    for (const approval of open) {
+      this.db
+        .prepare(`UPDATE approvals SET decision = 'deny', note = ?, decided_by = 'system', decided_at = ? WHERE id = ?`)
+        .run('The step ended before an answer.', this.now(), approval.id);
+      this.emitApproval(this.approvalRow(approval.id)!, actor);
+    }
+  }
+
+  private emitApproval(row: ApprovalRow, actor: string): void {
+    this.emit('approval.upsert', actor, row.job_id, row.step_id, { approval: approvalView(row) });
   }
 
   private failAttempt(step: StepRow, error: string, actor: string): void {
@@ -526,9 +671,13 @@ export class RelayStore {
     const job = jobView(this.requireJob(jobId));
     const steps = this.db.prepare('SELECT * FROM steps WHERE job_id = ? ORDER BY seq').all(jobId) as unknown as StepRow[];
     const { projectPath } = this.workspaceForJob(jobId);
+    const approvals = this.db
+      .prepare(`${APPROVAL_SELECT} WHERE s.job_id = ? ORDER BY a.created_at`)
+      .all(jobId) as unknown as ApprovalRow[];
     return {
       ...job,
       steps: steps.map((row) => this.view(row)),
+      approvals: approvals.map(approvalView),
       projectPath,
       mergeCommand: job.state === 'done' ? mergeCommand(projectPath, job.branch) : null,
     };
@@ -635,6 +784,24 @@ function stepView(row: StepRow, usage: StepUsage | null): StepView {
     createdAt: row.created_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
+    notBefore: row.not_before,
+  };
+}
+
+function approvalView(row: ApprovalRow): ApprovalView {
+  return {
+    id: row.id,
+    jobId: row.job_id,
+    stepId: row.step_id,
+    attempt: row.attempt,
+    tool: row.tool,
+    input: JSON.parse(row.input),
+    reason: row.reason,
+    decision: row.decision,
+    note: row.note,
+    decidedBy: row.decided_by,
+    createdAt: row.created_at,
+    decidedAt: row.decided_at,
   };
 }
 

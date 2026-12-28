@@ -9,6 +9,8 @@
  * after a reconnect. The relay records message ids, so a resend is acked but
  * not applied twice. Relay -> daemon messages are not resent: leases are the
  * source of truth, so a lost `assign_step` simply expires and is reassigned.
+ * The exception is `approval_decision`: the relay sends it again for every
+ * step a reconnecting daemon is still running (the daemon ignores repeats).
  */
 import { z } from 'zod';
 import { Ack, Envelope, Ulid } from './envelope.js';
@@ -56,6 +58,7 @@ export const ServerMessage = z.discriminatedUnion('type', [
   msg('welcome', z.object({ deviceId: Ulid, heartbeatMs: z.number().int().min(1), leaseMs: z.number().int().min(1) })),
   msg('assign_step', AssignedStep),
   msg('cancel_step', RunningStep.extend({ reason: z.string() })),
+  msg('approval_decision', ApprovalDecisionPayload()),
   Ack,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;
@@ -72,8 +75,35 @@ export type UsageReport = z.infer<typeof UsageReport>;
 
 export const StepResult = z.discriminatedUnion('outcome', [
   RunningStep.extend({ outcome: z.literal('succeeded'), output: z.unknown(), usage: UsageReport.optional() }),
-  RunningStep.extend({ outcome: z.literal('failed'), error: z.string().min(1).max(4000), usage: UsageReport.optional() }),
+  RunningStep.extend({
+    outcome: z.literal('failed'),
+    error: z.string().min(1).max(4000),
+    usage: UsageReport.optional(),
+    /** Set when Claude's usage limit stopped the step: retry then, without using up an attempt. */
+    retryAt: z.number().int().optional(),
+  }),
 ]);
+
+/** An agent wants to use a tool the Mac's rules don't allow by themselves: ask the phone. */
+export const ApprovalRequest = RunningStep.extend({
+  /** Chosen by the daemon; also the approval's id at the relay. */
+  requestId: Ulid,
+  tool: z.string().min(1).max(100),
+  input: z.unknown(),
+  /** Why the Mac's rules didn't decide it. */
+  reason: z.string().max(1000),
+});
+export type ApprovalRequest = z.infer<typeof ApprovalRequest>;
+
+function ApprovalDecisionPayload() {
+  return RunningStep.extend({
+    requestId: Ulid,
+    decision: z.enum(['allow', 'deny']),
+    message: z.string().max(1000).optional(),
+  });
+}
+export const ApprovalDecision = ApprovalDecisionPayload();
+export type ApprovalDecision = z.infer<typeof ApprovalDecision>;
 export type StepResult = z.infer<typeof StepResult>;
 
 export const DaemonMessage = z.discriminatedUnion('type', [
@@ -92,6 +122,7 @@ export const DaemonMessage = z.discriminatedUnion('type', [
   msg('heartbeat', z.object({ running: z.array(RunningStep).max(64) })),
   msg('step_started', RunningStep),
   msg('step_result', StepResult),
+  msg('approval_request', ApprovalRequest),
   Ack,
 ]);
 export type DaemonMessage = z.infer<typeof DaemonMessage>;

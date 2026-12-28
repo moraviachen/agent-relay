@@ -23,9 +23,23 @@ export type TranscriptEntry = { at: number } & (
   | { type: 'text'; text: string }
   | { type: 'tool'; tool: string; input: unknown }
   | { type: 'tool_result'; ok: boolean; output?: string }
-  | { type: 'permission'; tool: string; input: unknown; allowed: boolean; reason?: string }
+  | { type: 'permission'; tool: string; input: unknown; allowed: boolean; reason?: string; asked?: boolean }
+  | { type: 'asking'; tool: string; input: unknown; reason: string }
   | { type: 'end'; ok: boolean; error?: string; inputTokens: number; outputTokens: number; costUsd: number }
 );
+
+/** Claude's usage limit stopped the conversation; try again at `retryAt` (ms). */
+export class RateLimitedError extends Error {
+  constructor(readonly retryAt: number) {
+    super(`Claude's usage limit was reached; trying again at ${new Date(retryAt).toLocaleTimeString()}`);
+  }
+}
+
+export interface ToolRequest {
+  tool: string;
+  input: unknown;
+  reason: string;
+}
 
 export interface ConverseOptions {
   cwd: string;
@@ -35,6 +49,8 @@ export interface ConverseOptions {
   timeoutMs: number;
   /** Called once with the transcript, whether the conversation succeeded or not. */
   onTranscript?: (transcript: TranscriptEntry[]) => void;
+  /** Asks you (on your phone) about a request the policy leaves open. */
+  ask?: (request: ToolRequest) => Promise<{ allow: boolean; message?: string }>;
 }
 
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
@@ -51,6 +67,7 @@ export async function converse(profile: AgentProfile, options: ConverseOptions):
     const note = (entry: DistributiveOmit<TranscriptEntry, 'at'>) => result.transcript.push({ at: Date.now(), ...entry } as TranscriptEntry);
     note({ type: 'prompt', profile: profile.id, model: profile.model, text: options.prompt });
     let settled = false;
+    let limitedUntil: number | undefined;
 
     const settle = (error?: Error) => {
       if (settled) return;
@@ -85,20 +102,47 @@ export async function converse(profile: AgentProfile, options: ConverseOptions):
           result.costUsd += event.costUsd;
           return;
         case 'approval.requested': {
-          const verdict = options.policy(event.toolName, event.input);
-          result.decisions.push({ tool: event.toolName, input: event.input, allowed: verdict.allow });
-          note({ type: 'permission', tool: event.toolName, input: event.input, allowed: verdict.allow, reason: verdict.allow ? undefined : verdict.reason });
-          agent.decide(event.requestId, verdict.allow ? 'allow' : 'deny', verdict.allow ? undefined : verdict.reason);
-          return;
+          const { requestId, toolName: tool, input } = event;
+          const answer = (allowed: boolean, reason: string | undefined, asked: boolean) => {
+            if (settled) return;
+            result.decisions.push({ tool, input, allowed });
+            note({ type: 'permission', tool, input, allowed, reason: allowed ? undefined : reason, asked });
+            agent.decide(requestId, allowed ? 'allow' : 'deny', allowed ? undefined : reason);
+          };
+          const verdict = options.policy(tool, input);
+          if (verdict.allow) return answer(true, undefined, false);
+          if (verdict.ask && options.ask) {
+            note({ type: 'asking', tool, input, reason: verdict.reason });
+            options.ask({ tool, input, reason: verdict.reason }).then(
+              (decision) => answer(decision.allow, decision.message || 'You denied this from your phone.', true),
+              () => answer(false, 'No answer came back.', true),
+            );
+            return;
+          }
+          return answer(false, verdict.reason, false);
         }
+        case 'rateLimit':
+          if (event.info.status === 'rejected') {
+            const resetsAt = event.info.resetsAt;
+            limitedUntil = resetsAt ? resetsAt * 1000 : Date.now() + 15 * 60_000;
+          }
+          return;
         case 'turn.finished':
-          return settle(event.ok ? undefined : new Error(event.error ?? 'the agent stopped with an error'));
+          if (event.ok) return settle();
+          return settle(limitError(event.error) ?? new Error(event.error ?? 'the agent stopped with an error'));
         case 'exited':
-          return settle(new Error(`the agent exited before finishing${event.error ? `: ${event.error.slice(-500)}` : ''}`));
+          return settle(limitError(event.error) ?? new Error(`the agent exited before finishing${event.error ? `: ${event.error.slice(-500)}` : ''}`));
         default:
           return;
       }
     });
     agent.send(options.prompt);
+
+    /** Was this failure Claude's usage limit? Then it's worth waiting, not retrying now. */
+    function limitError(message: string | undefined): RateLimitedError | undefined {
+      if (limitedUntil) return new RateLimitedError(limitedUntil);
+      if (message && /usage limit|limit reached|rate limit/i.test(message)) return new RateLimitedError(Date.now() + 15 * 60_000);
+      return undefined;
+    }
   });
 }

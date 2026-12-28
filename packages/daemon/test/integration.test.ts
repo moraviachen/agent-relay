@@ -4,6 +4,7 @@ import type { DaemonConfig } from '../src/config.js';
 import type { Daemon } from '../src/Daemon.js';
 import { generateDeviceKey } from '../src/keys.js';
 import { pairDevice } from '../src/pair.js';
+import { RateLimitedError } from '../src/converse.js';
 import { FakeRunner, fakeOutput } from '../src/runners/fake.js';
 import { ControlledRunner, newJob, pair, rawDaemon, startDaemon, startRelay, TIMING, waitFor, type TestRelay } from './helpers.js';
 
@@ -128,6 +129,54 @@ describe('daemon and relay', () => {
     relay.store.cancelJob(id, 'user');
     const signal = runner.signals.get(`${step.id}:1`)!;
     await waitFor(() => signal.aborted, 'the runner to be stopped', TIMING.heartbeatMs * 5);
+  });
+
+  it('asks you on the phone and passes your answer back, even across a reconnect', async () => {
+    const { id } = newJob(relay);
+    const answers: Array<{ allow: boolean; message?: string }> = [];
+    const runner = {
+      run: async (step: Parameters<FakeRunner['run']>[0], _signal: AbortSignal, context?: { ask: (r: { tool: string; input: unknown; reason: string }) => Promise<{ allow: boolean; message?: string }> }) => {
+        if (step.kind === 'plan') {
+          answers.push(await context!.ask({ tool: 'Bash', input: { command: 'make' }, reason: 'not read-only' }));
+          answers.push(await context!.ask({ tool: 'Bash', input: { command: 'make clean' }, reason: 'not read-only' }));
+        }
+        return fakeOutput(step);
+      },
+    };
+    const daemon = run(config, runner, { minBackoffMs: 100 });
+
+    const first = await waitFor(() => job(id).approvals.find((a) => a.decision === null), 'a tool request');
+    expect(job(id)).toMatchObject({ state: 'needs_approval', pausedFrom: 'planning' });
+    relay.store.decideApproval(id, first.id, 'allow', undefined, 'user');
+    await waitFor(() => answers.length === 1, 'the answer to reach the runner');
+    expect(answers[0]).toEqual({ allow: true });
+
+    // Second request: the Mac drops offline before you answer.
+    const second = await waitFor(() => job(id).approvals.find((a) => a.decision === null), 'the second request');
+    daemon.dropConnection();
+    await waitFor(() => !relay.hub.isOnline(config.deviceId), 'the disconnect');
+    relay.store.decideApproval(id, second.id, 'deny', 'not now', 'user');
+    await waitFor(() => answers.length === 2, 'the answer after reconnecting');
+    expect(answers[1]).toEqual({ allow: false, message: 'not now' });
+    await waitFor(() => job(id).state === 'done', 'the job to finish');
+  });
+
+  it('waits out a usage limit, then carries on', async () => {
+    const { id } = newJob(relay);
+    let limited = false;
+    const runner = {
+      run: async (step: Parameters<FakeRunner['run']>[0]) => {
+        if (step.kind === 'plan' && !limited) {
+          limited = true;
+          throw new RateLimitedError(Date.now() + 300);
+        }
+        return fakeOutput(step);
+      },
+    };
+    run(config, runner);
+    await waitFor(() => job(id).steps[0]?.notBefore, 'the step to wait');
+    await waitFor(() => job(id).state === 'done', 'the job to finish');
+    expect(job(id).steps[0]).toMatchObject({ attempt: 2, maxAttempts: 4, state: 'succeeded' });
   });
 
   it('refuses daemons it cannot trust', async () => {

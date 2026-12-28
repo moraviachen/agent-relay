@@ -5,7 +5,12 @@
  */
 import { isAbsolute, relative, resolve } from 'node:path';
 
-export type ToolVerdict = { allow: true } | { allow: false; reason: string };
+/**
+ * allow / deny decide on the spot. `ask: true` means the rules don't settle it
+ * (say, a command outside the test list): you decide from your phone, and
+ * `reason` is shown to you. Without a phone to ask, it's a denial.
+ */
+export type ToolVerdict = { allow: true } | { allow: false; reason: string; ask?: boolean };
 export type ToolPolicy = (toolName: string, input: unknown) => ToolVerdict;
 
 /** Commands that only look. */
@@ -54,9 +59,11 @@ function readsInside(root: string, toolName: string, input: unknown): ToolVerdic
 export function planPolicy(root: string): ToolPolicy {
   return (toolName, input) =>
     readsInside(root, toolName, input) ??
-    (toolName === 'Bash' && commandAllowed((input as { command?: unknown })?.command, READ_ONLY_COMMANDS)
-      ? { allow: true }
-      : { allow: false, reason: 'Planning is read-only here. Reply with the plan instead.' });
+    (EDIT_TOOLS.has(toolName)
+      ? { allow: false, reason: 'Planning is read-only here. Reply with the plan instead.' }
+      : toolName === 'Bash' && commandAllowed((input as { command?: unknown })?.command, READ_ONLY_COMMANDS)
+        ? { allow: true }
+        : { allow: false, ask: true, reason: `Planning wants to use ${toolName}, which isn't a read-only command.` });
 }
 
 /** Implementing: edit files inside the worktree (not node_modules); no commands. */
@@ -67,7 +74,7 @@ export function implementPolicy(root: string): ToolPolicy {
     if (EDIT_TOOLS.has(toolName)) {
       return inside(root, pathOf(input)) ? { allow: true } : { allow: false, reason: 'Only files inside this project can be changed.' };
     }
-    return { allow: false, reason: 'Only file edits are allowed in this step.' };
+    return { allow: false, ask: true, reason: `The implement step wants to use ${toolName}; it normally only edits files.` };
   };
 }
 
@@ -81,7 +88,7 @@ export function reviewPolicy(root: string, reviewCommands: string[]): ToolPolicy
       const command = (input as { command?: unknown })?.command;
       return commandAllowed(command, allowed)
         ? { allow: true }
-        : { allow: false, reason: `Only these commands can run during review: ${allowed.join(', ')}. No chaining or pipes.` };
+        : { allow: false, ask: true, reason: 'Review wants to run a command that isn\'t on the test list.' };
     }
     return { allow: false, reason: "Review doesn't change files. Put what needs fixing in your notes." };
   };

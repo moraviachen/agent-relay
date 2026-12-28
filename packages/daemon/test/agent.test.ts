@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentProfile } from '@relay/agents';
 import { ulid, type AssignedStep, type StepInput } from '@relay/protocol/v2';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { git } from '../src/git.js';
 import { DEFAULT_REVIEW_COMMANDS } from '../src/policy.js';
 import { checkModel } from '../src/check.js';
+import { RateLimitedError } from '../src/converse.js';
 import { AgentRunner } from '../src/runners/agent.js';
 import { pair, startDaemon, startRelay, waitFor, type TestRelay } from './helpers.js';
 
@@ -124,6 +125,33 @@ describe('AgentRunner', () => {
     expect(local.takeUsage(plan)).toMatchObject({ inputTokens: 100, outputTokens: 20, costUsd: 0 });
   });
 
+  it('asks you about requests the rules leave open', async () => {
+    const asked: string[] = [];
+    const context = {
+      ask: async (request: { tool: string; input: unknown; reason: string }) => {
+        asked.push(`${request.tool} ${(request.input as { command: string }).command}`);
+        return { allow: true };
+      },
+    };
+    await runner.run(step({ kind: 'review', prompt: 'Say hi', tasks: TASKS }), new AbortController().signal, context);
+    expect(asked).toEqual(['Bash npm test && rm -rf /']);
+    expect(decisions().slice(-2).map((d) => [d.input.command, d.behavior])).toEqual([
+      ['npm test', 'allow'],
+      ['npm test && rm -rf /', 'allow'],
+    ]);
+  });
+
+  it('reports a usage limit with when to try again', async () => {
+    process.env.FAKE_RATE_LIMIT = '1';
+    try {
+      const error = await runner.run(step({ kind: 'plan', prompt: 'x' }), new AbortController().signal).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(RateLimitedError);
+      expect((error as RateLimitedError).retryAt).toBeGreaterThan(Date.now() + 3_000_000);
+    } finally {
+      delete process.env.FAKE_RATE_LIMIT;
+    }
+  });
+
   it('checks that a model answers a one-line instruction', async () => {
     expect(await checkModel(fake)).toMatchObject({ ok: true });
     expect(await checkModel({ ...fake, command: '/nonexistent/claude' })).toMatchObject({ ok: false, detail: expect.stringContaining("didn't answer") });
@@ -160,6 +188,13 @@ describe('a real job, end to end', () => {
     try {
       const project = relay.store.createProject({ name: 'demo', path: repo });
       const { id } = relay.store.createJob({ projectId: project.id, prompt: 'Say hi' }, 'user');
+      // Play your phone: deny whatever the agents ask about (the fake asks for `rm -rf build`, etc.).
+      const phone = setInterval(() => {
+        for (const approval of relay.store.getJob(id)?.approvals ?? []) {
+          if (!approval.decision) relay.store.decideApproval(id, approval.id, 'deny', 'no', 'user');
+        }
+      }, 20);
+      onTestFinished(() => clearInterval(phone));
 
       const review = await waitFor(() => relay.store.getJob(id)?.state === 'plan_review' && relay.store.getJob(id), 'the plan to be ready');
       expect(review.plan?.tasks.map((t) => t.title)).toEqual(['Write hello', 'Write bye']);
@@ -178,6 +213,10 @@ describe('a real job, end to end', () => {
       expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('Write hello\n');
       expect(readFileSync(join(repo, 'bye.txt'), 'utf8')).toBe('Write bye\n');
       expect(await git(repo, ['branch', '--list', 'relay/*'])).toBe('');
+      expect(done.approvals.map((a) => [a.tool, (a.input as { command?: string }).command, a.decision])).toEqual([
+        ['Bash', 'rm -rf build', 'deny'],
+        ['Bash', 'npm test && rm -rf /', 'deny'],
+      ]);
     } finally {
       daemon.stop();
     }

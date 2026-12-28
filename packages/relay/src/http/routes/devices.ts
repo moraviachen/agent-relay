@@ -13,7 +13,8 @@ export function registerDeviceRoutes(app: FastifyInstance, devices: DeviceStore,
     return reply.status(201).send(devices.createPairingCode(name));
   });
 
-  app.post(PAIR_ROUTE, async (request, reply) => {
+  // Public (the one-time code is the credential), so keep guessing slow.
+  app.post(PAIR_ROUTE, { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (request, reply) => {
     return reply.status(201).send(devices.pair(parse(PairDeviceBody, request.body)));
   });
 

@@ -1,4 +1,11 @@
-import { ApprovePlanBody, CreateJobBody, CreateProjectBody, ListJobsQuery, RequestPlanChangesBody } from '@relay/protocol/v2';
+import {
+  ApprovePlanBody,
+  CreateJobBody,
+  CreateProjectBody,
+  DecideApprovalBody,
+  ListJobsQuery,
+  RequestPlanChangesBody,
+} from '@relay/protocol/v2';
 import type { FastifyInstance } from 'fastify';
 import type { RelayStore } from '../../store/RelayStore.js';
 import { HttpError, parse } from '../errors.js';
@@ -29,6 +36,11 @@ export function registerJobRoutes(app: FastifyInstance, store: RelayStore): void
   app.post<{ Params: { id: string } }>('/api/jobs/:id/plan/approve', async (request) => {
     const { tasks } = parse(ApprovePlanBody, request.body);
     return store.approvePlan(request.params.id, tasks, 'user');
+  });
+
+  app.post<{ Params: { id: string; approvalId: string } }>('/api/jobs/:id/approvals/:approvalId', async (request) => {
+    const { decision, message } = parse(DecideApprovalBody, request.body);
+    return store.decideApproval(request.params.id, request.params.approvalId, decision, message, 'user');
   });
 
   app.post<{ Params: { id: string } }>('/api/jobs/:id/plan/changes', async (request) => {

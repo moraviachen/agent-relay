@@ -185,6 +185,17 @@ curl -X POST -H "Authorization: Bearer $T" -H 'content-type: application/json' \
      -d '{"feedback":"Use SQLite, not files"}' http://127.0.0.1:8080/api/jobs/<id>/plan/changes
 ```
 
+When an agent wants to do something the Mac's rules don't settle (a command
+that isn't on the review list, say), the job pauses in `needs_approval` and
+the request shows up in `GET /api/jobs/:id` under `approvals`. Answer it with
+`POST /api/jobs/:id/approvals/<approval id>` and `{"decision":"allow"}` or
+`{"decision":"deny","message":"use npm run test:unit instead"}`. Nobody
+answering for 30 minutes counts as a denial. Things the rules forbid outright
+(reading or editing outside the project, edits while planning or reviewing)
+are never asked about. If Claude's usage limit is reached, the step waits
+until the limit resets (`notBefore` on the step) and tries again, without
+using up one of its 3 attempts.
+
 Create the job with `"autopilot": true` to skip that stop. When the job is
 `done`, its `mergeCommand` (in `GET /api/jobs/:id`) is the one line that merges
 the branch into what you have checked out and deletes it.
@@ -205,8 +216,27 @@ part with curl.
 | `GET /api/events` | Server-Sent Events; resume with `?after=<seq>` or `Last-Event-ID` |
 | `POST /api/devices/pairing-codes`, `POST /api/devices/pair` | One-time code (10 minutes); the daemon trades it for a device id (no token needed) |
 | `GET /api/devices`, `POST /api/devices/:id/revoke` | Paired Macs and whether they're online / revoke one (disconnects it) |
+| `POST /api/jobs/:id/approvals/:approvalId` | Allow or deny an agent's tool request |
+| `GET /auth/github`, `POST /auth/logout`, `GET /api/me` | Sign in with GitHub (allowed accounts only) / sign out / who you are |
 | `GET /daemon` (WebSocket) | Where daemons connect: challenge, signed hello, then steps, heartbeats and acks |
 | `POST /api/dev/claim`, `/api/dev/steps/:id/start\|succeed\|fail`, `/api/dev/expire` | Act as a daemon (only with `RELAY_DEV_ENDPOINTS=1`, which `relay:dev` sets) |
+
+**Signing in.** Scripts use the dev token (a bearer token). Browsers sign in
+with GitHub: create an OAuth app (GitHub → Settings → Developer settings →
+OAuth Apps; callback URL `<PUBLIC_URL>/auth/github/callback`) and start the
+relay with these set:
+
+| Variable | Meaning |
+| --- | --- |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From the OAuth app |
+| `ALLOWED_GITHUB_IDS` | Comma-separated numeric GitHub user ids that may sign in (`gh api user --jq .id`) |
+| `PUBLIC_URL` | Where the relay is reached, e.g. `https://agent-relay.fly.dev` (callback, secure cookies, CSRF check) |
+| `RELAY_DEV_TOKEN` | The bearer token. Locally it's made for you; with `NODE_ENV=production` there is none unless you set it |
+| `TRUST_PROXY=1` | Behind Fly's proxy, so rate limits see real client addresses |
+
+Signed-in browsers get an httpOnly session cookie (30 days; the database
+stores only its hash). Writes with that cookie must come from the relay's own
+page. Pairing and sign-in are rate-limited.
 
 Results must quote the `attempt` from the claim; once a lease expires and the
 step is handed out again, the old attempt's results are rejected with 409.

@@ -24,6 +24,11 @@ function reply(text) {
 
 async function handle(prompt) {
   if (prompt.includes('connection check')) return reply('PONG');
+  if (process.env.FAKE_RATE_LIMIT) {
+    out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600 } });
+    out({ type: 'result', subtype: 'error', is_error: true, result: 'Claude usage limit reached' });
+    return;
+  }
   if (prompt.includes('You are planning')) {
     await ask('Bash', { command: 'git log --oneline' });
     await ask('Bash', { command: 'rm -rf build' });
