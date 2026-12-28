@@ -177,6 +177,17 @@ describe('event stream', () => {
     expect((await fetch(`${address}/api/events?after=-1`, { headers: auth })).status).toBe(400);
   });
 
+  it('skips the backlog with after=now', async () => {
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    await newJob('old');
+    const stream = await fetch(`${address}/api/events?after=now`, { headers: auth });
+    const reading = readEvents(stream, 2);
+    await newJob('new');
+    const events = await reading;
+    expect(events.map((e) => e.seq)).toEqual([3, 4]);
+    expect(events[0]).toMatchObject({ job: { prompt: 'new' } });
+  });
+
   it('needs the token too', async () => {
     const response = await app.inject({ method: 'GET', url: '/api/events' });
     expect(response.statusCode).toBe(401);

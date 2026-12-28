@@ -66,6 +66,9 @@ export function registerAuth(app: FastifyInstance, store: AuthStore, options: Au
     request.user = user;
   });
 
+  // Tells the sign-in page which ways to sign in exist (never the token itself).
+  app.get('/auth/config', async () => ({ github: Boolean(options.github), devToken: Boolean(options.devToken) }));
+
   app.get('/api/me', async (request) => ({ login: request.user!.login, githubId: request.user!.githubId }));
 
   app.post('/auth/logout', async (request, reply) => {

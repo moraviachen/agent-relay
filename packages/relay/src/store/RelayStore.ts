@@ -441,6 +441,11 @@ export class RelayStore {
   // Events
   // -------------------------------------------------------------------------
 
+  /** The newest event's seq (0 when there are none). */
+  latestEventSeq(): number {
+    return (this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events').get() as { seq: number }).seq;
+  }
+
   eventsAfter(seq: number, limit = 500): RelayEventV2[] {
     const rows = this.db
       .prepare('SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?')

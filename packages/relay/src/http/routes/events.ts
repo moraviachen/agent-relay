@@ -12,6 +12,7 @@ const PAGE = 500;
  * Server-Sent Events from the `events` table. A client resumes where it left
  * off with `?after=<seq>` or the standard `Last-Event-ID` header, so a dropped
  * connection loses nothing: it gets the backlog first, then live events.
+ * `?after=now` skips the backlog (for a client that loads snapshots itself).
  */
 export function registerEventRoutes(app: FastifyInstance, store: RelayStore, heartbeatMs = 25_000): void {
   // Streams never finish on their own, so drop their connections when the
@@ -22,7 +23,8 @@ export function registerEventRoutes(app: FastifyInstance, store: RelayStore, hea
   });
 
   app.get<{ Querystring: { after?: string } }>('/api/events', (request, reply) => {
-    let last = parse(Cursor, request.query.after ?? request.headers['last-event-id'] ?? 0);
+    const after = request.query.after ?? request.headers['last-event-id'] ?? 0;
+    let last = after === 'now' ? store.latestEventSeq() : parse(Cursor, after);
 
     reply.hijack();
     const raw = reply.raw;

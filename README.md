@@ -137,7 +137,21 @@ curl -H "Authorization: Bearer $T" -H 'content-type: application/json' \
 curl -N -H "Authorization: Bearer $T" http://127.0.0.1:8080/api/events     # live event stream
 ```
 
-In another terminal, pair the daemon once, then run it:
+**The phone app.** Build it once and the relay serves it at its own address
+(the same PWA as v1: it sees it's talking to the v2 relay and shows the v2
+screens). Open http://127.0.0.1:8080, paste the dev token (or sign in with
+GitHub, below), and you can start jobs, review and edit plans, allow or deny
+tool requests, copy the merge command, and pair or revoke Macs.
+
+```bash
+npm run build -w @relay/web           # once, and after changing the web app
+npm run relay:dev                     # restart the relay so it picks up the build
+# Working on the screens instead? Hot reload, proxied to the relay:
+RELAY_PORT=8080 npm run dev -w @relay/web    # http://localhost:5173
+```
+
+In another terminal, pair the daemon once, then run it (the app's **Macs** tab
+gives you the code and the exact command):
 
 ```bash
 T=$(cat packages/relay/.relay-data/dev-token)
@@ -213,11 +227,13 @@ part with curl.
 | `GET /api/jobs?state=`, `POST /api/jobs` | List / create jobs; a new job is queued with its plan step |
 | `GET /api/jobs/:id`, `POST /api/jobs/:id/cancel` | One job with its steps, usage and (when done) merge command / cancel it |
 | `POST /api/jobs/:id/plan/approve`, `POST /api/jobs/:id/plan/changes` | Approve the plan (optionally edited) / send it back with feedback |
-| `GET /api/events` | Server-Sent Events; resume with `?after=<seq>` or `Last-Event-ID` |
+| `GET /api/events` | Server-Sent Events; resume with `?after=<seq>` or `Last-Event-ID`; `?after=now` skips the backlog |
 | `POST /api/devices/pairing-codes`, `POST /api/devices/pair` | One-time code (10 minutes); the daemon trades it for a device id (no token needed) |
 | `GET /api/devices`, `POST /api/devices/:id/revoke` | Paired Macs and whether they're online / revoke one (disconnects it) |
 | `POST /api/jobs/:id/approvals/:approvalId` | Allow or deny an agent's tool request |
 | `GET /auth/github`, `POST /auth/logout`, `GET /api/me` | Sign in with GitHub (allowed accounts only) / sign out / who you are |
+| `GET /auth/config` | Which ways to sign in are on (for the sign-in page) |
+| `GET /` and other pages | The phone app, when `packages/web/dist` is built (`RELAY_WEB_DIST` to point elsewhere) |
 | `GET /daemon` (WebSocket) | Where daemons connect: challenge, signed hello, then steps, heartbeats and acks |
 | `POST /api/dev/claim`, `/api/dev/steps/:id/start\|succeed\|fail`, `/api/dev/expire` | Act as a daemon (only with `RELAY_DEV_ENDPOINTS=1`, which `relay:dev` sets) |
 
@@ -312,6 +328,10 @@ GET    /api/events                         SSE: session.upsert | session.removed
 | `components/chat/ApprovalCard.tsx` | Pending approvals, pinned above the composer |
 | `components/chat/ToolInputPreview.tsx` | Readable previews for Bash, Edit (diff), Write, else JSON |
 | `styles/global.css` | Design tokens (light + dark); components use CSS modules |
+| `main.tsx` | Asks `/healthz` which server it's on: the v2 relay gets `v2/`, v1 the screens above |
+| `v2/state.ts` | v2 jobs, steps and approvals as idempotent upserts (unit tested) |
+| `v2/api.ts`, `v2/events.ts`, `v2/store.tsx` | Relay client (cookie or dev token), live events with resume, routing by `?job=` / `?view=` |
+| `v2/screens/` | Sign-in, job list, new job, job detail (plan review, approvals, steps, merge), Macs |
 
 ## Extending it
 

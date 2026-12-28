@@ -1,5 +1,6 @@
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
+import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
 import { DAEMON_PROTOCOL_VERSION } from '@relay/protocol/v2';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -31,6 +32,8 @@ export interface RelayOptions {
   sseHeartbeatMs?: number;
   /** Lease and heartbeat timings; tests shorten them. */
   hub?: Partial<HubOptions>;
+  /** The built phone app (packages/web/dist). Served at /, with index.html for every other page. */
+  webDist?: string;
 }
 
 export interface Relay {
@@ -83,9 +86,31 @@ export function createRelay(options: RelayOptions): Relay {
     registerEventRoutes(scope, store, options.sseHeartbeatMs);
     if (options.devEndpoints) registerDevRoutes(scope, store);
     scope.get('/daemon', { websocket: true }, (socket) => hub.accept(socket));
+    if (options.webDist) registerWebApp(scope, options.webDist);
   });
 
   app.addHook('onReady', async () => hub.start());
   app.addHook('preClose', async () => hub.stop());
   return { app, store, devices, auth, hub };
+}
+
+/** Paths the app's pages never use: unknown ones there stay JSON 404s. */
+const NOT_PAGES = /^\/(api|auth|daemon|healthz)(\/|$)/;
+
+function registerWebApp(scope: FastifyInstance, root: string): void {
+  void scope.register(fastifyStatic, {
+    root,
+    index: 'index.html',
+    // Hashed bundles never change; the page itself must always be fresh.
+    setHeaders: (reply, path) => {
+      reply.header('cache-control', /[\\/]assets[\\/]/.test(path) ? 'public, max-age=31536000, immutable' : 'no-cache');
+    },
+  });
+  scope.setNotFoundHandler((request, reply) => {
+    const path = request.url.split('?')[0]!;
+    if ((request.method === 'GET' || request.method === 'HEAD') && !NOT_PAGES.test(path) && !/\.[a-z0-9]+$/i.test(path)) {
+      return reply.header('cache-control', 'no-cache').sendFile('index.html');
+    }
+    return reply.status(404).send({ error: 'not_found', message: `No route ${request.method} ${path}` });
+  });
 }
