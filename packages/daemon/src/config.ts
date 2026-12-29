@@ -28,6 +28,14 @@ export function loadDaemonConfig(path = daemonConfigPath): DaemonConfig | undefi
   return JSON.parse(readFileSync(path, 'utf8')) as DaemonConfig;
 }
 
+/**
+ * The identity from a new pairing or connect, keeping your own settings
+ * (allowed folders, review commands, roles, timeouts) from the old file.
+ */
+export function withNewIdentity(identity: Pick<DaemonConfig, 'relayUrl' | 'deviceId' | 'privateKey'>, previous?: DaemonConfig): DaemonConfig {
+  return { ...previous, ...identity };
+}
+
 export function saveDaemonConfig(config: DaemonConfig, path = daemonConfigPath): void {
   mkdirSync(resolve(path, '..'), { recursive: true, mode: 0o700 });
   writeFileSync(path, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });

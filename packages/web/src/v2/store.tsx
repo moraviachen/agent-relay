@@ -56,12 +56,14 @@ export function useStore(): Store {
 
 // --- Routing: ?job=<id> or ?view=devices, with the back button working --------------
 
-export type Route = { name: 'jobs' } | { name: 'job'; id: string } | { name: 'devices' };
+export type Route = { name: 'jobs' } | { name: 'job'; id: string } | { name: 'devices' } | { name: 'connect'; code?: string };
 
 function readRoute(): Route {
   const params = new URLSearchParams(location.search);
   const job = params.get('job');
   if (job) return { name: 'job', id: job };
+  const connect = params.get('connect');
+  if (connect !== null) return { name: 'connect', code: connect || undefined };
   if (params.get('view') === 'devices') return { name: 'devices' };
   return { name: 'jobs' };
 }
@@ -74,7 +76,14 @@ export function useRoute(): [Route, (route: Route) => void] {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
   const navigate = useCallback((next: Route) => {
-    const query = next.name === 'job' ? `?job=${next.id}` : next.name === 'devices' ? '?view=devices' : '/';
+    const query =
+      next.name === 'job'
+        ? `?job=${next.id}`
+        : next.name === 'devices'
+          ? '?view=devices'
+          : next.name === 'connect'
+            ? `?connect=${encodeURIComponent(next.code ?? '')}`
+            : '/';
     history.pushState(null, '', query);
     setRoute(next);
     window.scrollTo(0, 0);

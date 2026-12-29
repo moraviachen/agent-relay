@@ -517,3 +517,37 @@
   background: var(--accent);
   border-radius: var(--radius-m);
 }
+
+/* --- Connect ----------------------------------------------------------- */
+
+.codeInput {
+  font: 600 24px var(--mono);
+  letter-spacing: 0.12em;
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.inlineCode {
+  font-family: var(--mono);
+  letter-spacing: 0.06em;
+}
+
+.secondaryActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Cards space their children with gap; paragraphs inside add no margins of their own. */
+.card > p,
+.attentionCard > p {
+  margin: 0;
+}
+
+.inlineCode {
+  white-space: nowrap;
+}
+
+.spaced {
+  margin-top: 20px;
+}

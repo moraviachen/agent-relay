@@ -42,7 +42,9 @@ type Report = Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'a
 const ASK_TIMEOUT_MS = 31 * 60_000;
 
 /** Close codes after which retrying can't help. */
-const FATAL = new Set<number>([CLOSE.unauthorized, CLOSE.versionMismatch, CLOSE.replaced]);
+/** Close codes that retrying can't fix: revoked or unknown device, old protocol, another daemon took over. */
+export const FATAL_CLOSE: ReadonlySet<number> = new Set<number>([CLOSE.unauthorized, CLOSE.versionMismatch, CLOSE.replaced]);
+const FATAL = FATAL_CLOSE;
 
 export class Daemon extends EventEmitter {
   private socket: WebSocket | undefined;

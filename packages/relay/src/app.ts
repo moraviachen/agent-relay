@@ -9,7 +9,7 @@ import { DaemonHub, type HubOptions } from './hub/DaemonHub.js';
 import { registerAuth, type AuthOptions } from './http/auth.js';
 import { registerErrorHandler } from './http/errors.js';
 import { registerDevRoutes } from './http/routes/dev.js';
-import { PAIR_ROUTE, registerDeviceRoutes } from './http/routes/devices.js';
+import { PUBLIC_DEVICE_ROUTES, registerDeviceRoutes } from './http/routes/devices.js';
 import { registerEventRoutes } from './http/routes/events.js';
 import { registerJobRoutes } from './http/routes/jobs.js';
 import { AuthStore } from './store/AuthStore.js';
@@ -54,7 +54,7 @@ export function createRelay(options: RelayOptions): Relay {
   const devices = new DeviceStore(options.db);
   const auth = new AuthStore(options.db);
   const hub = new DaemonHub(store, devices, app.log, options.hub);
-  const authOptions: AuthOptions = { devToken: options.devToken, ...options.auth, publicRoutes: [PAIR_ROUTE] };
+  const authOptions: AuthOptions = { devToken: options.devToken, ...options.auth, publicRoutes: PUBLIC_DEVICE_ROUTES };
   const secure = authOptions.publicUrl?.startsWith('https://') ?? false;
 
   registerErrorHandler(app);
@@ -82,7 +82,7 @@ export function createRelay(options: RelayOptions): Relay {
     scope.get('/healthz', async () => ({ ok: true, daemonProtocol: DAEMON_PROTOCOL_VERSION }));
     registerAuth(scope, auth, authOptions);
     registerJobRoutes(scope, store);
-    registerDeviceRoutes(scope, devices, hub);
+    registerDeviceRoutes(scope, devices, hub, authOptions.publicUrl);
     registerEventRoutes(scope, store, options.sseHeartbeatMs);
     if (options.devEndpoints) registerDevRoutes(scope, store);
     scope.get('/daemon', { websocket: true }, (socket) => hub.accept(socket));

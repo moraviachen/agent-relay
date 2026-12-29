@@ -1,6 +1,12 @@
-import { hostname } from 'node:os';
-import { daemonConfigPath, loadDaemonConfig, relayHome, resolveSettings, saveDaemonConfig } from './config.js';
-import { Daemon } from './Daemon.js';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir, hostname, platform } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { daemonConfigPath, loadDaemonConfig, relayHome, resolveSettings, saveDaemonConfig, withNewIdentity } from './config.js';
+import { connectDevice } from './connect.js';
+import { Daemon, FATAL_CLOSE } from './Daemon.js';
 import { pairDevice } from './pair.js';
 import { checkModel } from './check.js';
 import { AgentRunner, defaultLogDir, defaultWorktreeRoot } from './runners/agent.js';
@@ -9,13 +15,14 @@ import type { StepRunner } from './runners/types.js';
 
 const usage = `Agent Relay daemon
 
-  npm run daemon -- pair <relay-url> <code> [--name "My Mac"]
+  npm run daemon -- connect <relay-url> [--name "My Mac"]   connect this machine: approve it on your phone
+                    [--no-browser] [--no-service]
+  npm run daemon -- pair <relay-url> <code> [--name "My Mac"]   or pair with a code from the app
   npm run daemon -- run            real agents: Claude plans and reviews, the local model implements
   npm run daemon -- run --fake     pretend steps (RELAY_FAKE_STEP_MS), for trying the relay
   npm run daemon -- check          ask the local model to say PONG, to test it
 
-Make a pairing code first:
-  curl -H "Authorization: Bearer <dev token>" -X POST <relay-url>/api/devices/pairing-codes`;
+Connecting again (to another relay, or after revoking) keeps your settings in daemon.json.`;
 
 const [command = 'run', ...args] = process.argv.slice(2);
 
@@ -29,7 +36,7 @@ switch (command) {
       process.exit(1);
     }
     try {
-      const config = await pairDevice(relayUrl, code, name);
+      const config = withNewIdentity(await pairDevice(relayUrl, code, name), loadDaemonConfig());
       saveDaemonConfig(config);
       console.log(`Paired as device ${config.deviceId}. Saved to ${daemonConfigPath}. Start with: npm run daemon -- run`);
     } catch (error) {
@@ -37,6 +44,43 @@ switch (command) {
       process.exit(1);
     }
     break;
+  }
+  case 'connect': {
+    const previous = loadDaemonConfig();
+    const relayUrl = args.find((arg, i) => !arg.startsWith('--') && args[i - 1] !== '--name') ?? previous?.relayUrl;
+    const nameIndex = args.indexOf('--name');
+    const name = nameIndex >= 0 ? args[nameIndex + 1]! : hostname().replace(/\.local$/, '');
+    if (!relayUrl) {
+      console.error(usage);
+      process.exit(1);
+    }
+    const abort = new AbortController();
+    process.once('SIGINT', () => abort.abort());
+    try {
+      const identity = await connectDevice(relayUrl, {
+        name,
+        signal: abort.signal,
+        onCode: (started) => {
+          const minutes = Math.round((started.expiresAt - Date.now()) / 60_000);
+          console.log(`\nTo connect "${name}", open this on your phone or here, signed in:\n\n  ${started.verifyUrl}\n`);
+          console.log(`and check it shows this code:  ${started.code}\n`);
+          console.log(`(Or open the app's Macs tab and enter the code.) Waiting for you to allow it, up to ${minutes} minutes…`);
+          if (!args.includes('--no-browser')) openInBrowser(started.verifyUrl);
+        },
+      });
+      const config = withNewIdentity(identity, previous);
+      saveDaemonConfig(config);
+      console.log(`\nConnected as device ${config.deviceId}. Saved to ${daemonConfigPath}.`);
+      if (previous && previous.deviceId !== config.deviceId) {
+        console.log('The old pairing stops working here; you can revoke it in the Macs tab.');
+      }
+      await offerService(args.includes('--no-service'));
+    } catch (error) {
+      if (abort.signal.aborted) console.error('\nStopped. Nothing was saved.');
+      else console.error(`\n${(error as Error).message}`);
+      process.exit(1);
+    }
+    process.exit(0);
   }
   case 'run': {
     const config = loadDaemonConfig();
@@ -75,7 +119,12 @@ switch (command) {
     daemon.on('asking', (step, request) =>
       console.log(`[daemon] ${step.kind} step wants ${request.tool} ${JSON.stringify(request.input).slice(0, 120)}: waiting for your answer`),
     );
-    daemon.on('fatal', () => process.exit(1));
+    daemon.on('disconnected', (code: number, reason: string) => {
+      if (!FATAL_CLOSE.has(code)) console.log(`[daemon] disconnected (${reason || code}); reconnecting`);
+    });
+    // Under the background service, exit "successfully" on a refusal that
+    // retrying can't fix (revoked, bad key), so launchd doesn't keep restarting it.
+    daemon.on('fatal', () => process.exit(process.env.RELAY_DAEMON_SERVICE === '1' ? 0 : 1));
     daemon.start();
     for (const signal of ['SIGINT', 'SIGTERM'] as const) {
       process.once(signal, () => {
@@ -98,4 +147,43 @@ switch (command) {
   }
   default:
     console.log(usage);
+}
+
+/** Opens a link in the default browser; if that fails, the printed link is enough. */
+function openInBrowser(url: string): void {
+  const p = platform();
+  const [cmd, cmdArgs] =
+    p === 'darwin' ? ['open', [url]] : p === 'win32' ? ['cmd', ['/c', 'start', '""', url.replace(/&/g, '^&')]] : ['xdg-open', [url]];
+  try {
+    const child = spawn(cmd as string, cmdArgs as string[], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // no browser here (SSH, a server): the link above still works on the phone
+  }
+}
+
+/** After connecting on a Mac: install or restart the background service if you say so. */
+async function offerService(skip: boolean): Promise<void> {
+  const script = resolve(dirname(fileURLToPath(import.meta.url)), '../../../scripts/daemon-service.sh');
+  const installed = existsSync(join(homedir(), 'Library/LaunchAgents/com.agentrelay.daemon.plist'));
+  if (skip || platform() !== 'darwin' || !existsSync(script) || !process.stdin.isTTY) {
+    console.log(
+      installed
+        ? 'Restart the background service to use it: npm run daemon:service -- restart'
+        : 'Start it with: npm run daemon -- run   (or in the background: npm run daemon:service -- install)',
+    );
+    return;
+  }
+  const question = installed
+    ? 'Restart the background service with this connection? [Y/n] '
+    : 'Run it in the background now and at every login? [Y/n] ';
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = (await rl.question(`\n${question}`)).trim().toLowerCase();
+  rl.close();
+  if (answer === '' || answer === 'y' || answer === 'yes') {
+    spawnSync('bash', [script, 'install'], { stdio: 'inherit' });
+  } else {
+    console.log('Start it with: npm run daemon -- run');
+  }
 }

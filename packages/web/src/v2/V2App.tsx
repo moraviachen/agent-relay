@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { devToken, loadAuthConfig, type AuthConfig } from './api';
+import { pendingConnect } from './connect';
+import { ConnectScreen } from './screens/Connect';
 import { Devices } from './screens/Devices';
 import { JobDetailScreen } from './screens/JobDetail';
 import { JobList } from './screens/JobList';
@@ -22,6 +24,9 @@ export function V2App() {
       setGate({ status: 'signed-in', login });
     } else {
       if (devToken.load()) devToken.clear();
+      // Opened from a connecting machine's link: keep its code through the sign-in.
+      const code = new URLSearchParams(location.search).get('connect');
+      if (code) pendingConnect.save(code);
       setGate({ status: 'signed-out', config, error: new URLSearchParams(location.search).get('error') ?? undefined });
     }
   }, []);
@@ -54,6 +59,13 @@ function Shell({ login, onSignedOut }: { login: string; onSignedOut: () => void 
   const [route, navigate] = useRoute();
   const live = state.connection === 'open';
 
+  // Back from signing in with a code from a machine's link: go straight to it.
+  useEffect(() => {
+    const code = pendingConnect.take();
+    if (code && route.name !== 'connect') navigate({ name: 'connect', code });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <div className={styles.app}>
       <header className={styles.header}>
@@ -62,10 +74,10 @@ function Shell({ login, onSignedOut }: { login: string; onSignedOut: () => void 
           Relay
         </button>
         <nav className={styles.nav}>
-          <button data-active={route.name !== 'devices'} onClick={() => navigate({ name: 'jobs' })}>
+          <button data-active={route.name === 'jobs' || route.name === 'job'} onClick={() => navigate({ name: 'jobs' })}>
             Jobs
           </button>
-          <button data-active={route.name === 'devices'} onClick={() => navigate({ name: 'devices' })}>
+          <button data-active={route.name === 'devices' || route.name === 'connect'} onClick={() => navigate({ name: 'devices' })}>
             Macs
           </button>
           <button
@@ -83,7 +95,8 @@ function Shell({ login, onSignedOut }: { login: string; onSignedOut: () => void 
       <main className={styles.main}>
         {route.name === 'jobs' && <JobList onOpen={(id) => navigate({ name: 'job', id })} />}
         {route.name === 'job' && <JobDetailScreen id={route.id} onBack={() => navigate({ name: 'jobs' })} />}
-        {route.name === 'devices' && <Devices />}
+        {route.name === 'devices' && <Devices onEnterCode={() => navigate({ name: 'connect' })} />}
+        {route.name === 'connect' && <ConnectScreen initialCode={route.code} onDone={() => navigate({ name: 'devices' })} />}
       </main>
     </div>
   );

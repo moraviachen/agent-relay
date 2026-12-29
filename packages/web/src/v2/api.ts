@@ -5,6 +5,7 @@
  */
 import type {
   ApprovalView,
+  ConnectRequestView,
   DeviceView,
   JobDetail,
   JobView,
@@ -88,6 +89,11 @@ export class V2Client {
   cancel = (id: string) => this.post<JobDetail>(`/api/jobs/${id}/cancel`);
   pairingCode = (name?: string) => this.post<PairingCodeView>('/api/devices/pairing-codes', name ? { name } : {});
   revoke = (id: string) => this.post<DeviceView>(`/api/devices/${id}/revoke`);
+  connectRequests = () => this.json<ConnectRequestView[]>('/api/devices/connect-requests');
+  lookupConnect = (code: string) => this.post<ConnectRequestView>('/api/devices/connect/lookup', { code });
+  approveConnect = (id: string, name?: string) =>
+    this.post<ConnectRequestView>(`/api/devices/connect/${id}/approve`, name ? { name } : {});
+  denyConnect = (id: string) => this.post<ConnectRequestView>(`/api/devices/connect/${id}/deny`);
 
   async signOut(): Promise<void> {
     devToken.clear();

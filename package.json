@@ -19,6 +19,7 @@
     "pair": "npm --prefix packages/server run pair",
     "relay:dev": "npm --prefix packages/relay run dev",
     "daemon": "npm --prefix packages/daemon start --",
+    "daemon:service": "bash scripts/daemon-service.sh",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "preinstall": "node scripts/check-env.cjs",

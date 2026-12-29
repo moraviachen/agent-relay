@@ -153,3 +153,56 @@ export interface DeviceView {
   revokedAt: number | null;
   online: boolean;
 }
+
+// --- Connecting without a code (HTTP) ---------------------------------------------
+// The machine asks to connect and shows a short code; you enter or confirm that
+// code on a signed-in screen and allow it; the machine collects its device id by
+// polling with signatures from the key it asked with.
+
+/** What a polling machine signs: `${CONNECT_SIGNATURE_PREFIX}${requestId}:${timestamp}`. */
+export const CONNECT_SIGNATURE_PREFIX = 'agent-relay-connect-v1:';
+
+export const StartConnectBody = z.object({
+  name: z.string().trim().min(1).max(100),
+  /** base64 DER (SPKI) Ed25519 public key. The private key never leaves the machine. */
+  publicKey: z.string().min(40).max(200),
+  os: z.string().trim().min(1).max(40).optional(),
+  arch: z.string().trim().min(1).max(40).optional(),
+});
+export type StartConnectBody = z.infer<typeof StartConnectBody>;
+
+export interface StartConnectView {
+  requestId: string;
+  /** Shown on the machine, e.g. "K7QM-2XPA". Only its hash is stored. */
+  code: string;
+  expiresAt: number;
+  /** Opens the connect screen with the code filled in. */
+  verifyUrl: string;
+  pollIntervalMs: number;
+}
+
+export const LookupConnectBody = z.object({ code: z.string().trim().min(8).max(20) });
+
+export const ApproveConnectBody = z.object({ name: z.string().trim().min(1).max(100).optional() });
+
+export const PollConnectBody = z.object({
+  requestId: Ulid,
+  timestamp: z.number().int().positive(),
+  signature: z.string().min(40).max(200),
+});
+export type PollConnectBody = z.infer<typeof PollConnectBody>;
+
+export type ConnectStatus = 'pending' | 'approved' | 'denied' | 'expired';
+
+export interface ConnectRequestView {
+  id: string;
+  name: string;
+  os: string | null;
+  arch: string | null;
+  status: ConnectStatus;
+  createdAt: number;
+  expiresAt: number;
+  deviceId: string | null;
+}
+
+export type PollConnectView = { status: 'pending' | 'denied' | 'expired' } | { status: 'approved'; deviceId: string };

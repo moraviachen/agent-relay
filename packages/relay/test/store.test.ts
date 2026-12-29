@@ -48,14 +48,14 @@ function expectError(fn: () => unknown, code: string): void {
 describe('migrations', () => {
   it('apply once and refuse a database newer than the code', () => {
     const fresh = openDatabase(':memory:');
-    expect(migrate(fresh)).toEqual([1, 2, 3, 4]);
+    expect(migrate(fresh)).toEqual([1, 2, 3, 4, 5]);
     expect(migrate(fresh)).toEqual([]);
     fresh.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (99, ?, 0)').run('future');
     expect(() => migrate(fresh)).toThrow(/schema version 99/);
   });
 
   it('are numbered without gaps', () => {
-    expect(loadMigrations().map((m) => m.version)).toEqual([1, 2, 3, 4]);
+    expect(loadMigrations().map((m) => m.version)).toEqual([1, 2, 3, 4, 5]);
   });
 });
 
@@ -66,7 +66,7 @@ describe('migration 003 (plan review)', () => {
     old.exec(`INSERT INTO projects (id, name, path, created_at) VALUES ('P', 'p', '/p', 0);
       INSERT INTO jobs (id, project_id, prompt, state, created_at, updated_at) VALUES ('01JF3Z8Q4W5X6Y7Z8A9B0C1D2E', 'P', 'x', 'done', 0, 0);
       INSERT INTO steps (id, job_id, seq, kind, state, input, created_at) VALUES ('S', '01JF3Z8Q4W5X6Y7Z8A9B0C1D2E', 1, 'plan', 'succeeded', '{}', 0);`);
-    expect(migrate(old)).toEqual([3, 4]);
+    expect(migrate(old)).toEqual([3, 4, 5]);
     expect(old.prepare('SELECT autopilot, branch FROM jobs').get()).toEqual({ autopilot: 1, branch: 'relay/8a9b0c1d2e' });
     expect(old.prepare('SELECT COUNT(*) AS n FROM steps').get()).toEqual({ n: 1 });
   });

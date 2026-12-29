@@ -2,12 +2,39 @@
  * Paired Macs: one-time pairing codes, device public keys and signature checks.
  */
 import { createHash, createPublicKey, randomBytes, verify, type KeyObject } from 'node:crypto';
-import type { DeviceView, PairDeviceBody, PairingCodeView } from '@relay/protocol/v2';
+import {
+  CONNECT_SIGNATURE_PREFIX,
+  type ConnectRequestView,
+  type DeviceView,
+  type PairDeviceBody,
+  type PairingCodeView,
+  type PollConnectBody,
+  type PollConnectView,
+  type StartConnectBody,
+} from '@relay/protocol/v2';
 import { transaction, type Db } from '../db/database.js';
 import { ulid } from '../ulid.js';
 import { StoreError } from './RelayStore.js';
 
 export const PAIRING_CODE_TTL_MS = 10 * 60_000;
+export const CONNECT_TTL_MS = 10 * 60_000;
+/** How far a poll's timestamp may be from the relay's clock. */
+export const CONNECT_CLOCK_SKEW_MS = 5 * 60_000;
+/** At most this many machines may be waiting at once (the start call needs no sign-in). */
+export const MAX_OPEN_CONNECT_REQUESTS = 20;
+
+interface ConnectRow {
+  id: string;
+  code_hash: string;
+  public_key: string;
+  name: string;
+  os: string | null;
+  arch: string | null;
+  status: 'pending' | 'approved' | 'denied';
+  created_at: number;
+  expires_at: number;
+  device_id: string | null;
+}
 
 interface DeviceRow {
   id: string;
@@ -30,25 +57,18 @@ export class DeviceStore {
 
   /** A code like "K7QM-2XPA", valid once for 10 minutes. */
   createPairingCode(name?: string): PairingCodeView {
-    const bytes = randomBytes(8);
-    const raw = [...bytes].map((b) => CODE_ALPHABET[b & 31]).join('');
+    const raw = newCode();
     const now = this.now();
     const expiresAt = now + PAIRING_CODE_TTL_MS;
     this.db
       .prepare('INSERT INTO pairing_codes (code_hash, name, created_at, expires_at) VALUES (?, ?, ?, ?)')
       .run(hashCode(raw), name ?? null, now, expiresAt);
-    return { code: `${raw.slice(0, 4)}-${raw.slice(4)}`, expiresAt };
+    return { code: formatCode(raw), expiresAt };
   }
 
   /** Trades a pairing code for a new device. The code works once. */
   pair(body: PairDeviceBody): { deviceId: string } {
-    let key: KeyObject;
-    try {
-      key = createPublicKey({ key: Buffer.from(body.publicKey, 'base64'), format: 'der', type: 'spki' });
-    } catch {
-      throw new StoreError('invalid', 'publicKey is not a base64 SPKI key');
-    }
-    if (key.asymmetricKeyType !== 'ed25519') throw new StoreError('invalid', 'publicKey must be an Ed25519 key');
+    checkPublicKey(body.publicKey);
 
     return transaction(this.db, () => {
       const now = this.now();
@@ -65,17 +85,120 @@ export class DeviceStore {
     });
   }
 
+  // --- Connecting without a code ---------------------------------------------------
+
+  /** A machine asks to connect. Returns the code it should show; only its hash is kept. */
+  startConnect(body: StartConnectBody): { requestId: string; code: string; expiresAt: number } {
+    checkPublicKey(body.publicKey);
+    return transaction(this.db, () => {
+      const now = this.now();
+      const open = this.db
+        .prepare("SELECT COUNT(*) AS n FROM connect_requests WHERE status = 'pending' AND expires_at > ?")
+        .get(now) as { n: number };
+      if (open.n >= MAX_OPEN_CONNECT_REQUESTS) {
+        throw new StoreError('conflict', 'Too many machines are waiting to connect. Try again in a few minutes.');
+      }
+      const id = ulid(now);
+      const raw = newCode();
+      const expiresAt = now + CONNECT_TTL_MS;
+      this.db
+        .prepare(
+          'INSERT INTO connect_requests (id, code_hash, public_key, name, os, arch, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(id, hashCode(raw), body.publicKey, body.name, body.os ?? null, body.arch ?? null, now, expiresAt);
+      return { requestId: id, code: formatCode(raw), expiresAt };
+    });
+  }
+
+  /** The request behind a code someone typed (or opened from the machine's link). */
+  lookupConnect(code: string): ConnectRequestView {
+    const row = this.db.prepare('SELECT * FROM connect_requests WHERE code_hash = ?').get(hashCode(normalizeCode(code))) as
+      | ConnectRow
+      | undefined;
+    if (!row) throw new StoreError('not_found', 'No machine is waiting with that code. Check it, or run connect again.');
+    return this.connectView(row);
+  }
+
+  /** Machines still waiting for an answer, newest first. */
+  openConnectRequests(): ConnectRequestView[] {
+    const rows = this.db
+      .prepare("SELECT * FROM connect_requests WHERE status = 'pending' AND expires_at > ? ORDER BY created_at DESC")
+      .all(this.now()) as unknown as ConnectRow[];
+    return rows.map((row) => this.connectView(row));
+  }
+
+  /** Allows a waiting machine: it becomes a device with the key it asked with. */
+  approveConnect(id: string, decidedBy: string, name?: string): ConnectRequestView {
+    return transaction(this.db, () => {
+      const row = this.openConnectRow(id);
+      const now = this.now();
+      const deviceId = ulid(now);
+      this.db
+        .prepare('INSERT INTO devices (id, name, public_key, created_at) VALUES (?, ?, ?, ?)')
+        .run(deviceId, name ?? row.name, row.public_key, now);
+      const updated = this.db
+        .prepare(
+          "UPDATE connect_requests SET status = 'approved', decided_at = ?, decided_by = ?, device_id = ? WHERE id = ? RETURNING *",
+        )
+        .get(now, decidedBy, deviceId, row.id) as unknown as ConnectRow;
+      return this.connectView(updated);
+    });
+  }
+
+  denyConnect(id: string, decidedBy: string): ConnectRequestView {
+    return transaction(this.db, () => {
+      const row = this.openConnectRow(id);
+      const updated = this.db
+        .prepare("UPDATE connect_requests SET status = 'denied', decided_at = ?, decided_by = ? WHERE id = ? RETURNING *")
+        .get(this.now(), decidedBy, row.id) as unknown as ConnectRow;
+      return this.connectView(updated);
+    });
+  }
+
+  /** The machine asks for its answer, signing with the key it asked with. */
+  pollConnect(body: PollConnectBody): PollConnectView {
+    const row = this.db.prepare('SELECT * FROM connect_requests WHERE id = ?').get(body.requestId) as ConnectRow | undefined;
+    // Same answer for "no such request" and "bad signature": don't confirm which ids exist.
+    const refuse = () => new StoreError('unauthorized', 'Unknown request or bad signature');
+    if (!row) throw refuse();
+    if (Math.abs(this.now() - body.timestamp) > CONNECT_CLOCK_SKEW_MS) {
+      throw new StoreError('unauthorized', "This machine's clock is more than 5 minutes off. Fix the time and try again.");
+    }
+    const message = `${CONNECT_SIGNATURE_PREFIX}${body.requestId}:${body.timestamp}`;
+    if (!verifyWith(row.public_key, message, body.signature)) throw refuse();
+    const view = this.connectView(row);
+    if (view.status === 'approved') return { status: 'approved', deviceId: view.deviceId! };
+    return { status: view.status };
+  }
+
+  private openConnectRow(id: string): ConnectRow {
+    const row = this.db.prepare('SELECT * FROM connect_requests WHERE id = ?').get(id) as ConnectRow | undefined;
+    if (!row) throw new StoreError('not_found', `no connect request ${id}`);
+    if (row.status !== 'pending') throw new StoreError('conflict', `This request was already ${row.status}.`);
+    if (row.expires_at <= this.now()) throw new StoreError('conflict', 'This request expired. Run connect again on the machine.');
+    return row;
+  }
+
+  private connectView(row: ConnectRow): ConnectRequestView {
+    const expired = row.status === 'pending' && row.expires_at <= this.now();
+    return {
+      id: row.id,
+      name: row.name,
+      os: row.os,
+      arch: row.arch,
+      status: expired ? 'expired' : row.status,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      deviceId: row.device_id,
+    };
+  }
+
   /** Checks a daemon's signature over `message` with the key it paired with. */
   verify(deviceId: string, message: string, signatureBase64: string): SignatureCheck {
     const row = this.row(deviceId);
     if (!row) return 'unknown_device';
     if (row.revoked_at !== null) return 'revoked';
-    try {
-      const key = createPublicKey({ key: Buffer.from(row.public_key, 'base64'), format: 'der', type: 'spki' });
-      return verify(null, Buffer.from(message), key, Buffer.from(signatureBase64, 'base64')) ? 'ok' : 'bad_signature';
-    } catch {
-      return 'bad_signature';
-    }
+    return verifyWith(row.public_key, message, signatureBase64) ? 'ok' : 'bad_signature';
   }
 
   touch(deviceId: string): void {
@@ -101,6 +224,33 @@ export class DeviceStore {
 
   private now(): number {
     return (this.options.now ?? Date.now)();
+  }
+}
+
+function newCode(): string {
+  return [...randomBytes(8)].map((b) => CODE_ALPHABET[b & 31]).join('');
+}
+
+function formatCode(raw: string): string {
+  return `${raw.slice(0, 4)}-${raw.slice(4)}`;
+}
+
+function checkPublicKey(publicKeyBase64: string): void {
+  let key: KeyObject;
+  try {
+    key = createPublicKey({ key: Buffer.from(publicKeyBase64, 'base64'), format: 'der', type: 'spki' });
+  } catch {
+    throw new StoreError('invalid', 'publicKey is not a base64 SPKI key');
+  }
+  if (key.asymmetricKeyType !== 'ed25519') throw new StoreError('invalid', 'publicKey must be an Ed25519 key');
+}
+
+function verifyWith(publicKeyBase64: string, message: string, signatureBase64: string): boolean {
+  try {
+    const key = createPublicKey({ key: Buffer.from(publicKeyBase64, 'base64'), format: 'der', type: 'spki' });
+    return verify(null, Buffer.from(message), key, Buffer.from(signatureBase64, 'base64'));
+  } catch {
+    return false;
   }
 }
 

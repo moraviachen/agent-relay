@@ -150,16 +150,20 @@ npm run relay:dev                     # restart the relay so it picks up the bui
 RELAY_PORT=8080 npm run dev -w @relay/web    # http://localhost:5173
 ```
 
-In another terminal, pair the daemon once, then run it (the app's **Macs** tab
-gives you the code and the exact command):
+In another terminal, connect the daemon once, then run it. `connect` makes the
+machine's key pair, shows a code and opens the app; you check the code and tap
+**Allow** (or enter the code in the **Macs** tab on your phone):
 
 ```bash
-T=$(cat packages/relay/.relay-data/dev-token)
-curl -X POST -H "Authorization: Bearer $T" http://127.0.0.1:8080/api/devices/pairing-codes   # {"code":"K7QM-2XPA",…}
-npm run daemon -- pair http://127.0.0.1:8080 K7QM-2XPA     # key pair + device id in ~/.agent-relay/daemon.json (0600)
+npm run daemon -- connect http://127.0.0.1:8080          # key pair + device id in ~/.agent-relay/daemon.json (0600)
 npm run daemon -- run                                      # real agents (needs Claude Code signed in, Ollama with gpt-oss:20b)
 npm run daemon -- run --fake                               # pretend steps; RELAY_FAKE_STEP_MS sets how long one takes
 ```
+
+No browser on that machine (over SSH, say)? Use `--no-browser` and enter the
+code on your phone, or pair with a one-time code from the Macs tab instead:
+`npm run daemon -- pair <relay-url> <code>`. Connecting or pairing again keeps
+your settings in `daemon.json`; only the identity changes.
 
 A job's project must be a git repository with at least one commit, in
 `~/Projects` (change with `allowedWorkdirs` in `~/.agent-relay/daemon.json`).
@@ -229,6 +233,8 @@ part with curl.
 | `POST /api/jobs/:id/plan/approve`, `POST /api/jobs/:id/plan/changes` | Approve the plan (optionally edited) / send it back with feedback |
 | `GET /api/events` | Server-Sent Events; resume with `?after=<seq>` or `Last-Event-ID`; `?after=now` skips the backlog |
 | `POST /api/devices/pairing-codes`, `POST /api/devices/pair` | One-time code (10 minutes); the daemon trades it for a device id (no token needed) |
+| `POST /api/devices/connect`, `POST /api/devices/connect/poll` | A machine asks to connect and shows a code; it collects its device id with signed polls (no token needed) |
+| `POST /api/devices/connect/lookup`, `GET /api/devices/connect-requests`, `POST /api/devices/connect/:id/approve\|deny` | Find a waiting machine by its code, list waiting machines, allow or deny one |
 | `GET /api/devices`, `POST /api/devices/:id/revoke` | Paired Macs and whether they're online / revoke one (disconnects it) |
 | `POST /api/jobs/:id/approvals/:approvalId` | Allow or deny an agent's tool request |
 | `GET /auth/github`, `POST /auth/logout`, `GET /api/me` | Sign in with GitHub (allowed accounts only) / sign out / who you are |
@@ -303,13 +309,33 @@ curl https://<app>.fly.dev/healthz          # {"ok":true,"daemonProtocol":1}
 ```
 
 **4. Connect the Mac.** Open `https://<app>.fly.dev` on your phone, sign in
-with GitHub, add it to the Home Screen, then go to **Macs → Pair a Mac**. Run
-the command it shows on the Mac, then start the daemon:
+with GitHub and add it to the Home Screen. Then on the Mac:
 
 ```bash
-npm run daemon -- pair https://<app>.fly.dev <code>
-npm run daemon -- run
+npm run daemon -- connect https://<app>.fly.dev
 ```
+
+It shows a code and opens the relay in the Mac's browser (sign in there too, or
+enter the code in the **Macs** tab on your phone). Check the code matches, tap
+**Allow**, and the Mac offers to start the background service. Without the
+service, start it by hand with `npm run daemon -- run`.
+
+To keep the daemon running without a Terminal window (it starts at login,
+reconnects after sleep and restarts if it crashes), install it as a background
+service instead of `-- run`:
+
+```bash
+npm run daemon:service -- install                # or: install --keep-awake
+npm run daemon:service -- status
+npm run daemon:service -- logs                   # follow ~/.agent-relay/daemon.log
+npm run daemon:service -- restart                # after pulling changes
+npm run daemon:service -- uninstall
+```
+
+`--keep-awake` stops the Mac from idle-sleeping while the daemon runs (closing
+the lid still sleeps it). The service never gets `ANTHROPIC_API_KEY`, so Claude
+steps always use your plan. If you revoke the Mac on the relay, the service
+stops instead of retrying; run `connect` again (it offers to restart the service).
 
 ### Releasing
 
