@@ -257,6 +257,104 @@ page. Pairing and sign-in are rate-limited.
 Results must quote the `attempt` from the claim; once a lease expires and the
 step is handed out again, the old attempt's results are rejected with 409.
 
+## Hosting the v2 relay (Fly.io)
+
+The relay runs as one always-on machine in San Jose (`sjc`, one of the regions
+Fly keeps after its 2027 consolidation), with its SQLite database on a volume
+that Fly snapshots daily (kept 14 days). Your phone and the Mac's daemon both
+reach it over HTTPS, so v2 needs no Tailscale. A 256 MB machine plus a 1 GB
+volume comes to about $2.50 a month at Fly's prices, which fits the Free plan's
+$5 of monthly usage (it needs a card on file). Stay on the Free plan, not
+Developer: Developer bills all usage. If a month goes over $5, Fly moves the
+account to Developer and bills the whole month. Everything below runs on the Mac; `<app>` is the
+name you pick, and the relay ends up at `https://<app>.fly.dev`.
+
+**1. Create the app and its volume** (once):
+
+```bash
+brew install flyctl && fly auth login
+fly apps create <app>                       # the name must be free on Fly
+fly volumes create relay_data -a <app> -r sjc -s 1 --snapshot-retention 14 --yes
+```
+
+**2. GitHub sign-in.** Create an OAuth app (GitHub → Settings → Developer
+settings → OAuth Apps → New): homepage `https://<app>.fly.dev`, callback
+`https://<app>.fly.dev/auth/github/callback`. Generate a client secret and copy
+it, then set the relay's settings (the secret goes from the clipboard straight
+to Fly, never into your shell history):
+
+```bash
+fly secrets set -a <app> \
+  GITHUB_CLIENT_ID=<client id> \
+  GITHUB_CLIENT_SECRET="$(pbpaste)" \
+  ALLOWED_GITHUB_IDS="$(gh api user --jq .id)" \
+  PUBLIC_URL=https://<app>.fly.dev
+```
+
+There's no dev token in production (set `RELAY_DEV_TOKEN` too if you want one
+for curl).
+
+**3. First deploy**, by hand. Fly builds the image on its own builders, so you
+don't need Docker:
+
+```bash
+fly deploy -a <app> --remote-only
+curl https://<app>.fly.dev/healthz          # {"ok":true,"daemonProtocol":1}
+```
+
+**4. Connect the Mac.** Open `https://<app>.fly.dev` on your phone, sign in
+with GitHub, add it to the Home Screen, then go to **Macs → Pair a Mac**. Run
+the command it shows on the Mac, then start the daemon:
+
+```bash
+npm run daemon -- pair https://<app>.fly.dev <code>
+npm run daemon -- run
+```
+
+### Releasing
+
+CI (`.github/workflows/ci.yml`) runs on every push and pull request:
+typecheck, tests, build, and a gitleaks scan of the whole history. Releases
+come from tags (`.github/workflows/release.yml`): the same checks, then a pause
+for your approval, then `fly deploy`, a `/healthz` check, and a GitHub Release
+with generated notes. Set it up once:
+
+```bash
+# A deploy token that can touch only this app, piped straight into GitHub (never printed)
+fly tokens create deploy -a <app> -x 8760h | gh secret set FLY_API_TOKEN
+gh variable set FLY_APP --body <app>
+
+# "production" environment: deploys wait for your approval; only v* tags (and main, for rollbacks) may deploy
+gh api -X PUT 'repos/{owner}/{repo}/environments/production' --input - <<EOF
+{"reviewers":[{"type":"User","id":$(gh api user --jq .id)}],
+ "deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
+EOF
+gh api -X POST 'repos/{owner}/{repo}/environments/production/deployment-branch-policies' -f name='v*' -f type=tag
+gh api -X POST 'repos/{owner}/{repo}/environments/production/deployment-branch-policies' -f name=main -f type=branch
+
+# Protect main from force-pushes and deletion
+gh api -X POST 'repos/{owner}/{repo}/rulesets' --input - <<'EOF'
+{"name":"main","target":"branch","enforcement":"active",
+ "conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"],"exclude":[]}},
+ "rules":[{"type":"non_fast_forward"},{"type":"deletion"}]}
+EOF
+```
+
+Then each release is:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+# Actions -> Release -> Review deployments -> Approve
+```
+
+**Rolling back:** Actions → Release → Run workflow, with the previous tag. It
+redeploys that tag (checks still run first). The token expires after a year;
+make a new one with the same command.
+
+**Backups:** Fly's daily snapshots (`fly volumes snapshots list <volume id>`)
+can be restored into a new volume. The relay keeps only job history; your
+code and branches stay on the Mac.
+
 ## Architecture
 
 ```
@@ -360,3 +458,5 @@ a class implementing `AgentBackend`, emit `BackendEvent`s, register it in
 - Approvals are never retried automatically; an answer to a stale request gets a 409.
 - Agent output is rendered as Markdown with remote images disabled and links opened with `noopener`.
 - Don't route work you're not allowed to put on a personal machine through this.
+- The hosted v2 relay never reaches into your Mac: the daemon dials out, signs in with its own key, and decides on the Mac what agents may do. Only the GitHub accounts in `ALLOWED_GITHUB_IDS` can sign in; a revoked Mac is disconnected at once.
+- The container runs the relay as an unprivileged user; the deploy token in GitHub can manage only the relay's Fly app.

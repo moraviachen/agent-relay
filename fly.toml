@@ -1,0 +1,41 @@
+# Fly.io config for the v2 relay. The app name isn't kept here: pass it with
+# `fly deploy -a <your-app>` (the release workflow uses the FLY_APP variable).
+# Setup steps are in the README, "Hosting the relay on Fly.io".
+
+primary_region = 'sjc'   # San Jose: one of the regions Fly keeps after 2027
+
+[build]
+  dockerfile = 'Dockerfile'
+
+[env]
+  NODE_ENV = 'production'
+
+# The database lives on this volume. Fly snapshots it daily.
+[mounts]
+  source = 'relay_data'
+  destination = '/data'
+  snapshot_retention = 14
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # One always-on machine: the Mac's daemon keeps a WebSocket open to it, and
+  # the phone should never wait for a cold start.
+  auto_stop_machines = 'off'
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = 'GET'
+    path = '/healthz'
+    interval = '30s'
+    timeout = '5s'
+    grace_period = '15s'
+
+# Small enough for Fly's Free plan ($5 of usage a month with a card on file).
+# The relay uses about 100 MB; swap covers spikes.
+swap_size_mb = 512
+
+[[vm]]
+  size = 'shared-cpu-1x'
+  memory = '256mb'
