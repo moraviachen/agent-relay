@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { defaultAgents, type AgentProfile } from '@relay/agents';
+import type { Role } from '@relay/protocol/v2';
 import { DEFAULT_REVIEW_COMMANDS } from './policy.js';
 
 /** What the daemon remembers after pairing, plus optional settings. Lives next to v1's config.json. */
@@ -18,6 +19,11 @@ export interface DaemonConfig {
   roles?: { planner?: string; worker?: string; reviewer?: string };
   /** Longest one step may take, in minutes. Default 30. */
   stepTimeoutMinutes?: number;
+  /**
+   * Switch an agent off on this machine, whatever the relay asks:
+   * { "local": { "enabled": false } }. The relay can't turn it back on.
+   */
+  agents?: Record<string, { enabled?: boolean }>;
 }
 
 export const relayHome = resolve(process.env.RELAY_HOME ?? join(homedir(), '.agent-relay'));
@@ -55,9 +61,14 @@ function readV1Config(): { agents?: AgentProfile[] } {
 }
 
 export interface ResolvedSettings {
+  /** Defaults when the relay doesn't name an agent (older relays). */
   planner: AgentProfile;
   worker: AgentProfile;
   reviewer: AgentProfile;
+  /** Every agent this machine knows, before role rules. */
+  profiles: AgentProfile[];
+  /** Agents switched off in daemon.json. */
+  disabled: Set<string>;
   allowedWorkdirs: string[];
   reviewCommands: string[];
   stepTimeoutMs: number;
@@ -75,22 +86,31 @@ export function resolveSettings(config: DaemonConfig): ResolvedSettings {
     if (!profile) throw new Error(`No agent profile "${id}" (known: ${agents.map((a) => a.id).join(', ')})`);
     return profile;
   };
-  const noEdits = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
-  const readOnly = (profile: AgentProfile): AgentProfile => ({
-    ...profile,
-    permissionMode: 'default',
-    disallowedTools: [...new Set([...(profile.disallowedTools ?? []), ...noEdits])],
-  });
-  // The worker only edits files. Removing every other tool shortens the
-  // instructions Claude Code sends, which matters on a local model's small context.
-  const worker = find(config.roles?.worker ?? 'local');
-  const workerOnly = ['Bash', 'BashOutput', 'KillShell', 'WebFetch', 'WebSearch', 'Task', 'Agent', 'TodoWrite', 'NotebookEdit', 'ExitPlanMode', 'SlashCommand', 'Skill'];
   return {
-    planner: readOnly(find(config.roles?.planner ?? 'claude-code')),
-    worker: { ...worker, disallowedTools: [...new Set([...(worker.disallowedTools ?? []), ...workerOnly])] },
-    reviewer: readOnly(find(config.roles?.reviewer ?? 'claude-code')),
+    planner: forRole('planner', find(config.roles?.planner ?? 'claude-code')),
+    worker: forRole('implementer', find(config.roles?.worker ?? 'local')),
+    reviewer: forRole('reviewer', find(config.roles?.reviewer ?? 'claude-code')),
+    profiles: agents,
+    disabled: new Set(Object.entries(config.agents ?? {}).filter(([, a]) => a.enabled === false).map(([id]) => id)),
     allowedWorkdirs: config.allowedWorkdirs ?? ['~/Projects'],
     reviewCommands: config.reviewCommands ?? DEFAULT_REVIEW_COMMANDS,
     stepTimeoutMs: (config.stepTimeoutMinutes ?? 30) * 60_000,
   };
+}
+
+const NO_EDITS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+// The implementer only edits files. Removing every other tool also shortens the
+// instructions Claude Code sends, which matters on a local model's small context.
+const IMPLEMENTER_REMOVES = ['Bash', 'BashOutput', 'KillShell', 'WebFetch', 'WebSearch', 'Task', 'Agent', 'TodoWrite', 'NotebookEdit', 'ExitPlanMode', 'SlashCommand', 'Skill'];
+
+/**
+ * The same agent shaped for a role, whichever agent it is: planning and
+ * reviewing get no edit tools; implementing gets file tools only. (The policy
+ * in policy.ts still checks every tool request on top of this.)
+ */
+export function forRole(role: Role, profile: AgentProfile): AgentProfile {
+  if (role === 'implementer') {
+    return { ...profile, disallowedTools: [...new Set([...(profile.disallowedTools ?? []), ...IMPLEMENTER_REMOVES])] };
+  }
+  return { ...profile, permissionMode: 'default', disallowedTools: [...new Set([...(profile.disallowedTools ?? []), ...NO_EDITS])] };
 }

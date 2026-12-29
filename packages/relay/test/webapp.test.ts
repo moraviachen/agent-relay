@@ -61,7 +61,7 @@ describe('serving the phone app', () => {
     expect(unknownApi.statusCode).toBe(404);
     expect(unknownApi.json()).toMatchObject({ error: 'not_found' });
     expect((await app.inject({ method: 'GET', url: '/api/jobs' })).statusCode).toBe(401);
-    expect((await app.inject({ method: 'GET', url: '/healthz' })).json()).toMatchObject({ ok: true, daemonProtocol: 1 });
+    expect((await app.inject({ method: 'GET', url: '/healthz' })).json()).toMatchObject({ ok: true, daemonProtocol: 2 });
     expect((await app.inject({ method: 'GET', url: '/assets/missing.js' })).statusCode).toBe(404);
     expect((await app.inject({ method: 'POST', url: '/somewhere' })).statusCode).toBe(404);
   });

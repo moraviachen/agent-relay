@@ -10,6 +10,7 @@
 import { EventEmitter } from 'node:events';
 import {
   CLOSE,
+  type Capabilities,
   DAEMON_PROTOCOL_VERSION,
   DAEMON_SIGNATURE_PREFIX,
   ServerMessage,
@@ -33,10 +34,16 @@ export interface DaemonOptions {
   slots?: number;
   minBackoffMs?: number;
   maxBackoffMs?: number;
+  /** How often to try again after being disconnected from the app. Default 30 seconds. */
+  pausedRetryMs?: number;
+  /** What agents this machine has; sent on every connect and when it changes (protocol 2). */
+  capabilities?: () => Promise<Capabilities>;
+  /** How often to look again for changes (Ollama started, an agent installed). Default 10 minutes. */
+  capabilitiesRefreshMs?: number;
   log?: (message: string) => void;
 }
 
-type Report = Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' }>;
+type Report = Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' | 'capabilities' }>;
 
 /** How long the daemon waits for your answer itself (the relay denies at 30 minutes). */
 const ASK_TIMEOUT_MS = 31 * 60_000;
@@ -49,6 +56,9 @@ const FATAL = FATAL_CLOSE;
 export class Daemon extends EventEmitter {
   private socket: WebSocket | undefined;
   private ready = false;
+  private paused = false;
+  private lastCapabilities: string | undefined;
+  private capabilitiesTimer: NodeJS.Timeout | undefined;
   private stopped = true;
   private failures = 0;
   private heartbeatMs = 20_000;
@@ -80,6 +90,7 @@ export class Daemon extends EventEmitter {
   stop(): void {
     this.stopped = true;
     clearTimeout(this.reconnectTimer);
+    clearInterval(this.capabilitiesTimer);
     this.socket?.close(1000, 'daemon stopping');
     for (const { controller } of this.running.values()) controller.abort();
   }
@@ -120,6 +131,13 @@ export class Daemon extends EventEmitter {
       this.emit('fatal', code, reason);
       return;
     }
+    if (code === CLOSE.paused) {
+      // Disconnected on purpose from the app: check back now and then until reconnected.
+      if (!this.paused) this.log('disconnected from the app; waiting to be reconnected');
+      this.paused = true;
+      this.reconnectTimer = setTimeout(() => this.connect(), this.options.pausedRetryMs ?? 30_000);
+      return;
+    }
     const min = this.options.minBackoffMs ?? 1000;
     const max = this.options.maxBackoffMs ?? 60_000;
     const delay = Math.min(max, min * 2 ** this.failures) * (0.5 + Math.random() / 2);
@@ -148,6 +166,9 @@ export class Daemon extends EventEmitter {
       case 'welcome':
         this.ready = true;
         this.failures = 0;
+        if (this.paused) this.log('reconnected from the app');
+        this.paused = false;
+        this.sendCapabilities(true);
         this.heartbeatMs = message.payload.heartbeatMs;
         clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = setInterval(() => this.sendNow(socket, 'heartbeat', { running: this.runningSteps() }), this.heartbeatMs);
@@ -238,7 +259,7 @@ export class Daemon extends EventEmitter {
       this.running.delete(stepId);
     }
     for (const [id, report] of this.outbox) {
-      if (report.payload.stepId === stepId && report.payload.attempt === attempt) this.outbox.delete(id);
+      if (report.type !== 'capabilities' && report.payload.stepId === stepId && report.payload.attempt === attempt) this.outbox.delete(id);
     }
     this.log(`dropped step ${stepId} (attempt ${attempt}): ${reason}`);
     this.emit('cancelled', stepId, attempt, reason);
@@ -248,6 +269,7 @@ export class Daemon extends EventEmitter {
     const report = this.outbox.get(of);
     this.outbox.delete(of);
     if (ok || !report) return;
+    if (report.type === 'capabilities') return this.log(`relay refused this machine's agent list: ${error ?? code}`);
     this.log(`relay refused ${report.type} for step ${report.payload.stepId}: ${error ?? code}`);
     if (code === 'stale_attempt') this.cancelled({ ...report.payload, reason: error ?? 'stale attempt' });
   }
@@ -257,6 +279,7 @@ export class Daemon extends EventEmitter {
     const steps = new Map<string, RunningStep>();
     for (const [stepId, { attempt }] of this.running) steps.set(`${stepId}:${attempt}`, { stepId, attempt });
     for (const report of this.outbox.values()) {
+      if (report.type === 'capabilities') continue;
       const { stepId, attempt } = report.payload;
       steps.set(`${stepId}:${attempt}`, { stepId, attempt });
     }
@@ -264,6 +287,27 @@ export class Daemon extends EventEmitter {
   }
 
   // --- Sending ------------------------------------------------------------------------
+
+  /** Tells the relay what agents this machine has. A failed check never blocks the connection. */
+  private sendCapabilities(always: boolean): void {
+    const detect = this.options.capabilities;
+    if (!detect) return;
+    if (!this.capabilitiesTimer) {
+      this.capabilitiesTimer = setInterval(() => this.ready && this.sendCapabilities(false), this.options.capabilitiesRefreshMs ?? 600_000);
+      this.capabilitiesTimer.unref();
+    }
+    void detect().then(
+      (capabilities) => {
+        const json = JSON.stringify(capabilities);
+        if (!always && json === this.lastCapabilities) return;
+        this.lastCapabilities = json;
+        // Replace an unsent older report instead of queueing both.
+        for (const [id, report] of this.outbox) if (report.type === 'capabilities') this.outbox.delete(id);
+        this.report('capabilities', capabilities);
+      },
+      (error: unknown) => this.log(`couldn't check this machine's agents: ${(error as Error).message}`),
+    );
+  }
 
   /** Queues a report until acked; sends it now if connected. */
   private report<T extends Report['type']>(type: T, payload: Extract<Report, { type: T }>['payload']): void {

@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { daemonConfigPath, loadDaemonConfig, relayHome, resolveSettings, saveDaemonConfig, withNewIdentity } from './config.js';
 import { connectDevice } from './connect.js';
+import { detectCapabilities } from './agents.js';
 import { Daemon, FATAL_CLOSE } from './Daemon.js';
 import { pairDevice } from './pair.js';
 import { checkModel } from './check.js';
@@ -100,7 +101,7 @@ switch (command) {
         logDir: defaultLogDir(relayHome),
         log: (line) => console.log(`[daemon] ${line}`),
       });
-      console.log(`[daemon] plan + review: ${settings.planner.label}; implement: ${settings.worker.label}`);
+      console.log(`[daemon] agents: ${settings.profiles.map((p) => p.id + (settings.disabled.has(p.id) ? ' (switched off)' : '')).join(', ')}; the relay picks one per role`);
       console.log(`[daemon] jobs may run in: ${settings.allowedWorkdirs.join(', ')}`);
       console.log(`[daemon] step transcripts: ${defaultLogDir(relayHome)}`);
       if (!args.includes('--skip-check')) {
@@ -113,7 +114,8 @@ switch (command) {
         }
       }
     }
-    const daemon = new Daemon({ ...config, runner });
+    const settings = resolveSettings(config);
+    const daemon = new Daemon({ ...config, runner, capabilities: () => detectCapabilities(settings) });
     daemon.on('ready', () => console.log(`[daemon] connected to ${config.relayUrl}`));
     daemon.on('assigned', (step) => console.log(`[daemon] ${step.kind} step ${step.stepId} (attempt ${step.attempt})`));
     daemon.on('asking', (step, request) =>

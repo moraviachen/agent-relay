@@ -2,11 +2,13 @@ import {
   ApproveConnectBody,
   CreatePairingCodeBody,
   LookupConnectBody,
+  MachineSettingsBody,
   PairDeviceBody,
   PollConnectBody,
   StartConnectBody,
   type StartConnectView,
 } from '@relay/protocol/v2';
+import { CLOSE } from '@relay/protocol/v2';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DaemonHub } from '../../hub/DaemonHub.js';
 import type { DeviceStore } from '../../store/DeviceStore.js';
@@ -75,6 +77,27 @@ export function registerDeviceRoutes(app: FastifyInstance, devices: DeviceStore,
   // --- Paired machines -----------------------------------------------------------
 
   app.get('/api/devices', async () => devices.list(hub.isOnline));
+
+  // Which agent plans, implements and reviews on this machine.
+  app.put<{ Params: { id: string } }>('/api/devices/:id/settings', async (request) =>
+    devices.saveSettings(request.params.id, parse(MachineSettingsBody, request.body)),
+  );
+
+  // Disconnect / reconnect: the machine stays paired. Steps it was running go
+  // back to the queue when their leases run out.
+  app.post<{ Params: { id: string } }>('/api/devices/:id/disconnect', async (request) => {
+    const device = devices.pause(request.params.id, hub.isOnline);
+    hub.disconnect(device.id, 'disconnected from the app', CLOSE.paused);
+    return { ...device, online: false };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/devices/:id/reconnect', async (request) => devices.resume(request.params.id, hub.isOnline));
+
+  // Only a revoked machine can be deleted.
+  app.delete<{ Params: { id: string } }>('/api/devices/:id', async (request, reply) => {
+    devices.delete(request.params.id);
+    return reply.status(204).send();
+  });
 
   app.post<{ Params: { id: string } }>('/api/devices/:id/revoke', async (request) => {
     const device = devices.revoke(request.params.id, hub.isOnline);

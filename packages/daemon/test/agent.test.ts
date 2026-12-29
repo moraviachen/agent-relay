@@ -73,7 +73,7 @@ describe('AgentRunner', () => {
       ['git log --oneline', 'allow'],
       ['rm -rf build', 'deny'],
     ]);
-    expect(runner.takeUsage(plan)).toEqual({ model: 'fake', inputTokens: 100, outputTokens: 20, costUsd: 0.01 });
+    expect(runner.takeUsage(plan)).toEqual({ agent: 'fake', model: 'default', inputTokens: 100, outputTokens: 20, costUsd: 0.01 });
     expect(existsSync(join(root, 'worktrees', plan.jobId))).toBe(false); // attempt folder cleaned up
     expect(await git(repo, ['worktree', 'list'])).not.toContain('worktrees');
   });

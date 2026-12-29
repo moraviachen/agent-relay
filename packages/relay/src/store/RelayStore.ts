@@ -20,9 +20,11 @@ import type {
   Task,
   UsageReport,
 } from '@relay/protocol/v2';
+import { ROLE_FOR_STEP, type RoleChoices } from '@relay/protocol/v2';
 import { transaction, type Db } from '../db/database.js';
 import { createJob, decide, MAX_ATTEMPTS, type Command, type JobInput, type JobSnapshot } from '../orchestrator/machine.js';
 import { ulid } from '../ulid.js';
+import { resolveJobAgents } from './machines.js';
 
 export type StoreErrorCode = 'not_found' | 'conflict' | 'stale_attempt' | 'unauthorized' | 'invalid';
 
@@ -65,6 +67,7 @@ interface JobRow {
   task_index: number;
   branch: string;
   error: string | null;
+  agents: string | null;
   version: number;
   created_at: number;
   updated_at: number;
@@ -87,6 +90,8 @@ interface StepRow {
   started_at: number | null;
   finished_at: number | null;
   not_before: number | null;
+  agent: string | null;
+  model: string | null;
 }
 
 interface ApprovalRow {
@@ -129,9 +134,14 @@ export class RelayStore {
   // -------------------------------------------------------------------------
 
   createProject(body: CreateProjectBody): ProjectView {
+    if (body.deviceId) {
+      const device = this.db.prepare('SELECT revoked_at FROM devices WHERE id = ?').get(body.deviceId) as { revoked_at: number | null } | undefined;
+      if (!device) throw new StoreError('not_found', `no device ${body.deviceId}`);
+      if (device.revoked_at !== null) throw new StoreError('conflict', 'That machine was revoked.');
+    }
     const row = this.db
-      .prepare('INSERT INTO projects (id, name, path, created_at) VALUES (?, ?, ?, ?) RETURNING *')
-      .get(ulid(this.now()), body.name, body.path, this.now()) as unknown as ProjectRow;
+      .prepare('INSERT INTO projects (id, device_id, name, path, created_at) VALUES (?, ?, ?, ?, ?) RETURNING *')
+      .get(ulid(this.now()), body.deviceId ?? null, body.name, body.path, this.now()) as unknown as ProjectRow;
     return projectView(row);
   }
 
@@ -143,20 +153,25 @@ export class RelayStore {
   // Jobs
   // -------------------------------------------------------------------------
 
-  createJob(body: Pick<CreateJobBody, 'projectId' | 'prompt'> & { autopilot?: boolean }, actor: string): JobDetail {
+  createJob(
+    body: Pick<CreateJobBody, 'projectId' | 'prompt' | 'agents'> & { autopilot?: boolean },
+    actor: string,
+  ): JobDetail {
     return this.write(() => {
-      if (!this.db.prepare('SELECT 1 FROM projects WHERE id = ?').get(body.projectId)) {
-        throw new StoreError('not_found', `no project ${body.projectId}`);
-      }
+      const project = this.db.prepare('SELECT device_id FROM projects WHERE id = ?').get(body.projectId) as
+        | { device_id: string | null }
+        | undefined;
+      if (!project) throw new StoreError('not_found', `no project ${body.projectId}`);
+      const agents = resolveJobAgents(this.db, project.device_id, body.agents);
       const { next, commands } = createJob(body.prompt, body.autopilot ?? false);
       const now = this.now();
       const id = ulid(now);
       const row = this.db
         .prepare(
-          `INSERT INTO jobs (id, project_id, prompt, state, autopilot, branch, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+          `INSERT INTO jobs (id, project_id, prompt, state, autopilot, branch, agents, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
         )
-        .get(id, body.projectId, body.prompt, next.state, next.autopilot ? 1 : 0, branchFor(id), now, now) as unknown as JobRow;
+        .get(id, body.projectId, body.prompt, next.state, next.autopilot ? 1 : 0, branchFor(id), agents ? JSON.stringify(agents) : null, now, now) as unknown as JobRow;
       this.emitJob(row, actor);
       for (const command of commands) this.run(command, row.id, actor, undefined);
       return this.detail(row.id);
@@ -213,16 +228,26 @@ export class RelayStore {
               SET state = 'leased', attempt = attempt + 1, lease_device_id = ?, lease_expires_at = ?,
                   error = NULL, not_before = NULL
             WHERE id = (
-              SELECT s.id FROM steps s JOIN jobs j ON j.id = s.job_id
+              SELECT s.id FROM steps s JOIN jobs j ON j.id = s.job_id JOIN projects p ON p.id = j.project_id
                WHERE s.state = 'queued'
                  AND (s.not_before IS NULL OR s.not_before <= ?)
                  AND j.state NOT IN ('needs_approval','done','failed','cancelled')
+                 AND (p.device_id IS NULL OR p.device_id = ?)
                ORDER BY s.created_at, s.seq
                LIMIT 1)
             RETURNING *`,
         )
-        .get(deviceId, now + leaseMs, now) as unknown as StepRow | undefined;
+        .get(deviceId, now + leaseMs, now, deviceId) as unknown as StepRow | undefined;
       if (!row) return undefined;
+      // Record which agent this attempt runs with, from the job's role choices.
+      const job = this.db.prepare('SELECT agents FROM jobs WHERE id = ?').get(row.job_id) as { agents: string | null };
+      if (job.agents) {
+        const choice = (JSON.parse(job.agents) as RoleChoices)[ROLE_FOR_STEP[row.kind]];
+        Object.assign(
+          row,
+          this.db.prepare('UPDATE steps SET agent = ?, model = ? WHERE id = ? RETURNING agent, model').get(choice.agent, choice.model ?? null, row.id),
+        );
+      }
       this.emitStep(row, `device:${deviceId}`);
       return this.view(row);
     });
@@ -704,10 +729,10 @@ export class RelayStore {
   private recordUsage(step: StepRow, usage: UsageReport): void {
     this.db
       .prepare(
-        `INSERT INTO usage (step_id, attempt, model, input_tokens, output_tokens, cost_usd, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usage (step_id, attempt, agent, model, input_tokens, output_tokens, cost_usd, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(step.id, step.attempt, usage.model, usage.inputTokens, usage.outputTokens, usage.costUsd, this.now());
+      .run(step.id, step.attempt, usage.agent ?? step.agent, usage.model, usage.inputTokens, usage.outputTokens, usage.costUsd, this.now());
   }
 
   private emitJob(row: JobRow, actor: string): void {
@@ -760,6 +785,7 @@ function jobView(row: JobRow): JobView {
     state: row.state,
     pausedFrom: row.paused_from,
     autopilot: row.autopilot === 1,
+    agents: row.agents ? (JSON.parse(row.agents) as RoleChoices) : null,
     branch: row.branch,
     reworkCount: row.rework_count,
     plan: row.plan ? JSON.parse(row.plan) : null,
@@ -778,6 +804,8 @@ function stepView(row: StepRow, usage: StepUsage | null): StepView {
     seq: row.seq,
     kind: row.kind,
     state: row.state,
+    agent: row.agent,
+    model: row.model,
     attempt: row.attempt,
     maxAttempts: row.max_attempts,
     input: JSON.parse(row.input),

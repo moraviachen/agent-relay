@@ -56,12 +56,19 @@ export function useStore(): Store {
 
 // --- Routing: ?job=<id> or ?view=devices, with the back button working --------------
 
-export type Route = { name: 'jobs' } | { name: 'job'; id: string } | { name: 'devices' } | { name: 'connect'; code?: string };
+export type Route =
+  | { name: 'jobs' }
+  | { name: 'job'; id: string }
+  | { name: 'devices' }
+  | { name: 'device'; id: string }
+  | { name: 'connect'; code?: string };
 
 function readRoute(): Route {
   const params = new URLSearchParams(location.search);
   const job = params.get('job');
   if (job) return { name: 'job', id: job };
+  const device = params.get('device');
+  if (device) return { name: 'device', id: device };
   const connect = params.get('connect');
   if (connect !== null) return { name: 'connect', code: connect || undefined };
   if (params.get('view') === 'devices') return { name: 'devices' };
@@ -81,6 +88,8 @@ export function useRoute(): [Route, (route: Route) => void] {
         ? `?job=${next.id}`
         : next.name === 'devices'
           ? '?view=devices'
+          : next.name === 'device'
+            ? `?device=${next.id}`
           : next.name === 'connect'
             ? `?connect=${encodeURIComponent(next.code ?? '')}`
             : '/';

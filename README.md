@@ -173,6 +173,23 @@ your checkout is never touched; implement steps commit to the job's branch
 planning reads only, implementing edits files only, reviewing reads and may run
 test commands (`reviewCommands` in daemon.json).
 
+**Choosing agents.** When the daemon connects it tells the relay which agents
+it found (Claude Code; the local model if Ollama has it). Tap the machine in
+the **Macs** tab to pick who plans, implements and reviews, and the model for
+each, or turn the local model off to use commercial models only. The New job
+sheet shows those choices and lets you change them for one job. Whichever agent
+you pick, the role's rules above still apply. To switch an agent off on the
+machine itself, so the relay can't use it, add to `~/.agent-relay/daemon.json`:
+
+```json
+"agents": { "local": { "enabled": false } }
+```
+
+From the same screen you can **Disconnect** a machine for a while (it stays
+paired and takes no work; **Reconnect** brings it back within about 30 seconds),
+**Revoke** it for good, and **Delete** a revoked one. A project belongs to the
+machine you add it on; only that machine runs its jobs.
+
 #### Local model
 
 Claude Code sends long built-in instructions with every request. If the local
@@ -235,7 +252,9 @@ part with curl.
 | `POST /api/devices/pairing-codes`, `POST /api/devices/pair` | One-time code (10 minutes); the daemon trades it for a device id (no token needed) |
 | `POST /api/devices/connect`, `POST /api/devices/connect/poll` | A machine asks to connect and shows a code; it collects its device id with signed polls (no token needed) |
 | `POST /api/devices/connect/lookup`, `GET /api/devices/connect-requests`, `POST /api/devices/connect/:id/approve\|deny` | Find a waiting machine by its code, list waiting machines, allow or deny one |
-| `GET /api/devices`, `POST /api/devices/:id/revoke` | Paired Macs and whether they're online / revoke one (disconnects it) |
+| `GET /api/devices`, `POST /api/devices/:id/revoke` | Paired machines (online, their agents, role settings) / revoke one (disconnects it) |
+| `PUT /api/devices/:id/settings` | Who plans, implements and reviews on that machine, and whether the local model is used |
+| `POST /api/devices/:id/disconnect\|reconnect`, `DELETE /api/devices/:id` | Disconnect a machine for a while or bring it back / delete a revoked one |
 | `POST /api/jobs/:id/approvals/:approvalId` | Allow or deny an agent's tool request |
 | `GET /auth/github`, `POST /auth/logout`, `GET /api/me` | Sign in with GitHub (allowed accounts only) / sign out / who you are |
 | `GET /auth/config` | Which ways to sign in are on (for the sign-in page) |

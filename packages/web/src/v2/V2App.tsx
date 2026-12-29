@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { devToken, loadAuthConfig, type AuthConfig } from './api';
 import { pendingConnect } from './connect';
 import { ConnectScreen } from './screens/Connect';
+import { MachineScreen } from './screens/Machine';
 import { Devices } from './screens/Devices';
 import { JobDetailScreen } from './screens/JobDetail';
 import { JobList } from './screens/JobList';
@@ -77,7 +78,7 @@ function Shell({ login, onSignedOut }: { login: string; onSignedOut: () => void 
           <button data-active={route.name === 'jobs' || route.name === 'job'} onClick={() => navigate({ name: 'jobs' })}>
             Jobs
           </button>
-          <button data-active={route.name === 'devices' || route.name === 'connect'} onClick={() => navigate({ name: 'devices' })}>
+          <button data-active={route.name === 'devices' || route.name === 'device' || route.name === 'connect'} onClick={() => navigate({ name: 'devices' })}>
             Macs
           </button>
           <button
@@ -95,7 +96,10 @@ function Shell({ login, onSignedOut }: { login: string; onSignedOut: () => void 
       <main className={styles.main}>
         {route.name === 'jobs' && <JobList onOpen={(id) => navigate({ name: 'job', id })} />}
         {route.name === 'job' && <JobDetailScreen id={route.id} onBack={() => navigate({ name: 'jobs' })} />}
-        {route.name === 'devices' && <Devices onEnterCode={() => navigate({ name: 'connect' })} />}
+        {route.name === 'devices' && (
+          <Devices onEnterCode={() => navigate({ name: 'connect' })} onOpen={(id) => navigate({ name: 'device', id })} />
+        )}
+        {route.name === 'device' && <MachineScreen id={route.id} onBack={() => navigate({ name: 'devices' })} />}
         {route.name === 'connect' && <ConnectScreen initialCode={route.code} onDone={() => navigate({ name: 'devices' })} />}
       </main>
     </div>

@@ -4,6 +4,9 @@
 import { createHash, createPublicKey, randomBytes, verify, type KeyObject } from 'node:crypto';
 import {
   CONNECT_SIGNATURE_PREFIX,
+  type Capabilities,
+  type MachineSettingsBody,
+  type MachineSettingsView,
   type ConnectRequestView,
   type DeviceView,
   type PairDeviceBody,
@@ -14,6 +17,7 @@ import {
 } from '@relay/protocol/v2';
 import { transaction, type Db } from '../db/database.js';
 import { ulid } from '../ulid.js';
+import { machineAgents, saveCapabilities, saveSettings } from './machines.js';
 import { StoreError } from './RelayStore.js';
 
 export const PAIRING_CODE_TTL_MS = 10 * 60_000;
@@ -43,6 +47,7 @@ interface DeviceRow {
   created_at: number;
   last_seen_at: number | null;
   revoked_at: number | null;
+  paused_at: number | null;
 }
 
 const CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -207,7 +212,7 @@ export class DeviceStore {
 
   list(isOnline: (id: string) => boolean): DeviceView[] {
     const rows = this.db.prepare('SELECT * FROM devices ORDER BY created_at').all() as unknown as DeviceRow[];
-    return rows.map((row) => view(row, isOnline(row.id)));
+    return rows.map((row) => this.view(row, isOnline(row.id)));
   }
 
   revoke(deviceId: string, isOnline: (id: string) => boolean): DeviceView {
@@ -215,7 +220,84 @@ export class DeviceStore {
       .prepare('UPDATE devices SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? RETURNING *')
       .get(this.now(), deviceId) as unknown as DeviceRow | undefined;
     if (!row) throw new StoreError('not_found', `no device ${deviceId}`);
-    return view(row, isOnline(row.id));
+    return this.view(row, isOnline(row.id));
+  }
+
+  /** What agents a machine has, as it reported them on its last connect. */
+  setCapabilities(deviceId: string, capabilities: Capabilities): void {
+    saveCapabilities(this.db, deviceId, capabilities, this.now());
+  }
+
+  saveSettings(deviceId: string, body: MachineSettingsBody): MachineSettingsView {
+    const row = this.row(deviceId);
+    if (!row) throw new StoreError('not_found', `no device ${deviceId}`);
+    if (row.revoked_at !== null) throw new StoreError('conflict', 'This machine was revoked.');
+    return saveSettings(this.db, deviceId, body, this.now());
+  }
+
+  /** Disconnect from the app: the machine stays paired but is turned away until reconnected. */
+  pause(deviceId: string, isOnline: (id: string) => boolean): DeviceView {
+    const row = this.db
+      .prepare('UPDATE devices SET paused_at = COALESCE(paused_at, ?) WHERE id = ? AND revoked_at IS NULL RETURNING *')
+      .get(this.now(), deviceId) as unknown as DeviceRow | undefined;
+    if (!row) throw this.missingOrRevoked(deviceId);
+    return this.view(row, isOnline(row.id));
+  }
+
+  resume(deviceId: string, isOnline: (id: string) => boolean): DeviceView {
+    const row = this.db
+      .prepare('UPDATE devices SET paused_at = NULL WHERE id = ? AND revoked_at IS NULL RETURNING *')
+      .get(deviceId) as unknown as DeviceRow | undefined;
+    if (!row) throw this.missingOrRevoked(deviceId);
+    return this.view(row, isOnline(row.id));
+  }
+
+  isPaused(deviceId: string): boolean {
+    return (this.row(deviceId)?.paused_at ?? null) !== null;
+  }
+
+  /**
+   * Removes a revoked machine for good. Its projects stay, no longer tied to a
+   * machine; its jobs' history stays.
+   */
+  delete(deviceId: string): void {
+    transaction(this.db, () => {
+      const row = this.row(deviceId);
+      if (!row) throw new StoreError('not_found', `no device ${deviceId}`);
+      if (row.revoked_at === null) throw new StoreError('conflict', 'Revoke the machine before deleting it.');
+      this.db.prepare('UPDATE projects SET device_id = NULL WHERE device_id = ?').run(deviceId);
+      this.db.prepare('UPDATE pairing_codes SET device_id = NULL WHERE device_id = ?').run(deviceId);
+      this.db.prepare('UPDATE connect_requests SET device_id = NULL WHERE device_id = ?').run(deviceId);
+      this.db.prepare('DELETE FROM machine_settings WHERE device_id = ?').run(deviceId);
+      this.db.prepare('DELETE FROM inbox WHERE device_id = ?').run(deviceId);
+      this.db.prepare('DELETE FROM devices WHERE id = ?').run(deviceId);
+    });
+  }
+
+  private missingOrRevoked(deviceId: string): StoreError {
+    return this.row(deviceId)
+      ? new StoreError('conflict', 'This machine was revoked.')
+      : new StoreError('not_found', `no device ${deviceId}`);
+  }
+
+  /** A paired, not revoked machine, for checks like "does this project's machine exist?". */
+  requireActive(deviceId: string): void {
+    const row = this.row(deviceId);
+    if (!row) throw new StoreError('not_found', `no device ${deviceId}`);
+    if (row.revoked_at !== null) throw new StoreError('conflict', 'This machine was revoked.');
+  }
+
+  private view(row: DeviceRow, online: boolean): DeviceView {
+    return {
+      id: row.id,
+      name: row.name,
+      createdAt: row.created_at,
+      lastSeenAt: row.last_seen_at,
+      revokedAt: row.revoked_at,
+      pausedAt: row.paused_at,
+      online: online && row.revoked_at === null && row.paused_at === null,
+      ...machineAgents(this.db, row.id),
+    };
   }
 
   private row(id: string): DeviceRow | undefined {
@@ -263,13 +345,3 @@ function hashCode(code: string): string {
   return createHash('sha256').update(code).digest('hex');
 }
 
-function view(row: DeviceRow, online: boolean): DeviceView {
-  return {
-    id: row.id,
-    name: row.name,
-    createdAt: row.created_at,
-    lastSeenAt: row.last_seen_at,
-    revokedAt: row.revoked_at,
-    online: online && row.revoked_at === null,
-  };
-}

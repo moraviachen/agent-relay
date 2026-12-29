@@ -9,6 +9,9 @@ import type {
   DeviceView,
   JobDetail,
   JobView,
+  MachineSettingsBody,
+  MachineSettingsView,
+  RoleChoices,
   PairingCodeView,
   ProjectView,
   Task,
@@ -79,9 +82,10 @@ export class V2Client {
   projects = () => this.json<ProjectView[]>('/api/projects');
   devices = () => this.json<DeviceView[]>('/api/devices');
 
-  createProject = (name: string, path: string) => this.post<ProjectView>('/api/projects', { name, path });
-  createJob = (projectId: string, prompt: string, autopilot: boolean) =>
-    this.post<JobDetail>('/api/jobs', { projectId, prompt, autopilot });
+  createProject = (name: string, path: string, deviceId?: string) =>
+    this.post<ProjectView>('/api/projects', { name, path, ...(deviceId ? { deviceId } : {}) });
+  createJob = (projectId: string, prompt: string, autopilot: boolean, agents?: Partial<RoleChoices>) =>
+    this.post<JobDetail>('/api/jobs', { projectId, prompt, autopilot, ...(agents && Object.keys(agents).length ? { agents } : {}) });
   approvePlan = (id: string, tasks?: Task[]) => this.post<JobDetail>(`/api/jobs/${id}/plan/approve`, tasks ? { tasks } : {});
   requestChanges = (id: string, feedback: string) => this.post<JobDetail>(`/api/jobs/${id}/plan/changes`, { feedback });
   decide = (approval: ApprovalView, decision: 'allow' | 'deny', message?: string) =>
@@ -89,6 +93,10 @@ export class V2Client {
   cancel = (id: string) => this.post<JobDetail>(`/api/jobs/${id}/cancel`);
   pairingCode = (name?: string) => this.post<PairingCodeView>('/api/devices/pairing-codes', name ? { name } : {});
   revoke = (id: string) => this.post<DeviceView>(`/api/devices/${id}/revoke`);
+  saveSettings = (id: string, body: MachineSettingsBody) => this.send<MachineSettingsView>('PUT', `/api/devices/${id}/settings`, body);
+  disconnectDevice = (id: string) => this.post<DeviceView>(`/api/devices/${id}/disconnect`);
+  reconnectDevice = (id: string) => this.post<DeviceView>(`/api/devices/${id}/reconnect`);
+  deleteDevice = (id: string) => this.send<void>('DELETE', `/api/devices/${id}`);
   connectRequests = () => this.json<ConnectRequestView[]>('/api/devices/connect-requests');
   lookupConnect = (code: string) => this.post<ConnectRequestView>('/api/devices/connect/lookup', { code });
   approveConnect = (id: string, name?: string) =>
@@ -108,6 +116,13 @@ export class V2Client {
   }
 
   private post<T>(path: string, body: unknown = {}): Promise<T> {
-    return this.json<T>(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return this.send<T>('POST', path, body);
+  }
+
+  private send<T>(method: string, path: string, body?: unknown): Promise<T> {
+    return this.json<T>(
+      path,
+      body === undefined ? { method } : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
+    );
   }
 }

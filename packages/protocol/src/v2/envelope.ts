@@ -4,7 +4,9 @@
 import { z } from 'zod';
 
 /** Bumped when the relay and a daemon can no longer talk to each other. */
-export const DAEMON_PROTOCOL_VERSION = 1;
+/** 2 adds `capabilities` and per-step agent choices. The relay still accepts 1. */
+export const DAEMON_PROTOCOL_VERSION = 2;
+export const MIN_DAEMON_PROTOCOL_VERSION = 1;
 
 /** ULID: 26 Crockford base32 characters, sortable by creation time. */
 export const Ulid = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/, 'expected a ULID');

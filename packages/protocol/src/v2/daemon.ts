@@ -14,6 +14,7 @@
  */
 import { z } from 'zod';
 import { Ack, Envelope, Ulid } from './envelope.js';
+import { AgentChoice, AgentId, Capabilities, type MachineAgentsView } from './agents.js';
 import { StepInput, StepKind } from './steps.js';
 
 /** The daemon signs `${DAEMON_SIGNATURE_PREFIX}${nonce}` with its Ed25519 key. */
@@ -26,6 +27,7 @@ export const CLOSE = {
   replaced: 4409, //       the same device connected again
   versionMismatch: 4426,
   timeout: 4408, //        no hello in time, or no heartbeat for too long
+  paused: 4423, //         disconnected from the app: try again now and then, quietly
 } as const;
 
 const Attempt = z.number().int().min(1);
@@ -45,6 +47,8 @@ export const AssignedStep = z.object({
   /** Branch that collects the job's commits (created from HEAD by the first step). */
   branch: z.string().regex(/^relay\/[a-z0-9-]+$/),
   leaseMs: z.number().int().min(1),
+  /** Which agent and model to run this step with (protocol 2). Older relays don't send it. */
+  agent: AgentChoice.optional(),
 });
 export type AssignedStep = z.infer<typeof AssignedStep>;
 
@@ -66,6 +70,8 @@ export type ServerMessage = z.infer<typeof ServerMessage>;
 // --- Daemon -> relay -----------------------------------------------------------
 
 export const UsageReport = z.object({
+  /** Which agent ran (protocol 2). */
+  agent: AgentId.optional(),
   model: z.string().max(100),
   inputTokens: z.number().int().min(0),
   outputTokens: z.number().int().min(0),
@@ -123,6 +129,8 @@ export const DaemonMessage = z.discriminatedUnion('type', [
   msg('step_started', RunningStep),
   msg('step_result', StepResult),
   msg('approval_request', ApprovalRequest),
+  /** What agents the machine has (on every connect, and when that changes). */
+  msg('capabilities', Capabilities),
   Ack,
 ]);
 export type DaemonMessage = z.infer<typeof DaemonMessage>;
@@ -145,13 +153,15 @@ export interface PairingCodeView {
   expiresAt: number;
 }
 
-export interface DeviceView {
+export interface DeviceView extends MachineAgentsView {
   id: string;
   name: string;
   createdAt: number;
   lastSeenAt: number | null;
   revokedAt: number | null;
   online: boolean;
+  /** Disconnected from the app: still paired, takes no work until reconnected. */
+  pausedAt: number | null;
 }
 
 // --- Connecting without a code (HTTP) ---------------------------------------------

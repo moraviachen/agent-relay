@@ -15,6 +15,7 @@ import { randomBytes } from 'node:crypto';
 import {
   CLOSE,
   DAEMON_PROTOCOL_VERSION,
+  MIN_DAEMON_PROTOCOL_VERSION,
   DAEMON_SIGNATURE_PREFIX,
   DaemonMessage,
   ulid,
@@ -102,8 +103,9 @@ export class DaemonHub {
   }
 
   /** Disconnects a device that was just revoked. */
-  disconnect(deviceId: string, reason: string): void {
-    this.live.get(deviceId)?.close(CLOSE.unauthorized, reason);
+  /** Closes a machine's connection: for good (revoked), or until it's reconnected (`paused`). */
+  disconnect(deviceId: string, reason: string, code: number = CLOSE.unauthorized): void {
+    this.live.get(deviceId)?.close(code, reason);
   }
 
   /** Expires leases, drops silent connections, and hands out work. Runs every tickMs. */
@@ -129,14 +131,21 @@ export class DaemonHub {
   /** @internal */
   hello(connection: DaemonConnection, message: Extract<DaemonMessage, { type: 'hello' }>): void {
     const { deviceId, protocol, signature, slots, running } = message.payload;
-    if (protocol !== DAEMON_PROTOCOL_VERSION) {
-      connection.close(CLOSE.versionMismatch, `relay speaks protocol v${DAEMON_PROTOCOL_VERSION}, daemon v${protocol}; update it`);
+    if (protocol < MIN_DAEMON_PROTOCOL_VERSION || protocol > DAEMON_PROTOCOL_VERSION) {
+      connection.close(
+        CLOSE.versionMismatch,
+        `relay speaks protocol v${MIN_DAEMON_PROTOCOL_VERSION}-${DAEMON_PROTOCOL_VERSION}, daemon v${protocol}; update ${protocol > DAEMON_PROTOCOL_VERSION ? 'the relay' : 'the daemon'}`,
+      );
       return;
     }
     const check = this.devices.verify(deviceId, DAEMON_SIGNATURE_PREFIX + connection.nonce, signature);
     if (check !== 'ok') {
       this.log.warn(`daemon refused: ${check}`);
       connection.close(CLOSE.unauthorized, check);
+      return;
+    }
+    if (this.devices.isPaused(deviceId)) {
+      connection.close(CLOSE.paused, 'disconnected from the app');
       return;
     }
     const previous = this.live.get(deviceId);
@@ -170,10 +179,14 @@ export class DaemonHub {
   }
 
   /** @internal */
-  handle(connection: DaemonConnection, message: Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' }>): void {
+  handle(
+    connection: DaemonConnection,
+    message: Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' | 'capabilities' }>,
+  ): void {
     const deviceId = connection.deviceId!;
     const actor = `device:${deviceId}`;
     const outcome = this.store.handleOnce(deviceId, message.id, () => {
+      if (message.type === 'capabilities') return void this.devices.setCapabilities(deviceId, message.payload);
       if (message.type === 'approval_request') return void this.store.requestApproval(message.payload, actor);
       const { stepId, attempt } = message.payload;
       if (message.type === 'step_started') return void this.store.startStep(stepId, attempt, actor);
@@ -268,6 +281,7 @@ export class DaemonHub {
       input: step.input,
       ...this.store.workspaceForJob(step.jobId),
       leaseMs: this.options.leaseMs,
+      ...(step.agent ? { agent: { agent: step.agent, ...(step.model ? { model: step.model } : {}) } } : {}),
     };
   }
 
@@ -351,6 +365,7 @@ class DaemonConnection {
         case 'step_started':
         case 'step_result':
         case 'approval_request':
+        case 'capabilities':
           return this.hub.handle(this, message);
       }
     } catch (error) {

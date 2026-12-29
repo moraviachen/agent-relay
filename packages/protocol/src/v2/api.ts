@@ -2,6 +2,7 @@
  * The relay's REST API and event stream, as seen by web clients.
  */
 import { z } from 'zod';
+import { AgentChoice, type RoleChoices } from './agents.js';
 import { Ulid } from './envelope.js';
 import { Task, type PlanOutput, type StepInput, type StepKind } from './steps.js';
 
@@ -28,6 +29,8 @@ export const CreateProjectBody = z.object({
   name: z.string().trim().min(1).max(100),
   /** Folder on the Mac. The daemon checks it against its own allow-list. */
   path: z.string().trim().min(1).max(1000),
+  /** The machine it lives on. Omitted: any machine may take its jobs. */
+  deviceId: Ulid.optional(),
 });
 export type CreateProjectBody = z.infer<typeof CreateProjectBody>;
 
@@ -36,6 +39,8 @@ export const CreateJobBody = z.object({
   prompt: z.string().trim().min(1).max(20_000),
   /** Skip plan review: implement as soon as the plan is ready. */
   autopilot: z.boolean().default(false),
+  /** Agents for this job only; roles left out use the machine's settings. */
+  agents: z.object({ planner: AgentChoice, implementer: AgentChoice, reviewer: AgentChoice }).partial().optional(),
 });
 export type CreateJobBody = z.infer<typeof CreateJobBody>;
 
@@ -81,6 +86,9 @@ export interface StepView {
   seq: number;
   kind: StepKind;
   state: StepState;
+  /** The agent and model this step was given (protocol 2), null before it ran or with older relays. */
+  agent: string | null;
+  model: string | null;
   /** Increases every time the step is handed to a device; results must quote it. */
   attempt: number;
   maxAttempts: number;
@@ -111,6 +119,8 @@ export interface JobView {
   state: JobState;
   /** false: the job stops at plan_review until you approve the plan. */
   autopilot: boolean;
+  /** The agents chosen for each role when the job was created. */
+  agents: RoleChoices | null;
   /** Git branch on the Mac that collects the job's commits. */
   branch: string;
   /** While `needs_approval`, the state to return to. */
@@ -157,3 +167,4 @@ export type RelayEventV2 =
   | { seq: number; type: 'job.upsert'; at: number; actor: string; job: JobView }
   | { seq: number; type: 'step.upsert'; at: number; actor: string; step: StepView }
   | { seq: number; type: 'approval.upsert'; at: number; actor: string; approval: ApprovalView };
+

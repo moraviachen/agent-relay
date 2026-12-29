@@ -1,16 +1,19 @@
 /**
- * Runs job steps with real agents on this Mac:
+ * Runs job steps with real agents on this machine. The relay names the agent
+ * and model for each step (by default Claude plans and reviews, the local
+ * model implements); the role decides what it may do:
  *
- *   plan       Claude, read-only, returns the task list
- *   implement  the local model, file edits only, one task; the result is committed to the job branch
- *   review     Claude, read-only plus test commands, returns approve / rework / reject
+ *   plan       read-only, returns the task list
+ *   implement  file edits only, one task; the result is committed to the job branch
+ *   review     read-only plus test commands, returns approve / rework / reject
  *
  * Each attempt works in its own worktree (see workspace.ts).
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentProfile } from '@relay/agents';
-import type { AssignedStep, UsageReport } from '@relay/protocol/v2';
+import { ROLE_FOR_STEP, type AssignedStep, type UsageReport } from '@relay/protocol/v2';
+import { isLocal, profileFor } from '../agents.js';
 import { converse, type Conversation, type TranscriptEntry } from '../converse.js';
 import { git } from '../git.js';
 import { implementPolicy, planPolicy, reviewPolicy } from '../policy.js';
@@ -19,9 +22,14 @@ import { addWorktree, commitAndAdvance, ensureBranch, resolveProject } from '../
 import type { StepContext, StepRunner } from './types.js';
 
 export interface AgentRunnerOptions {
+  /** Defaults for each role when the relay names no agent. */
   planner: AgentProfile;
   worker: AgentProfile;
   reviewer: AgentProfile;
+  /** Agents the relay may name. Default: the three above. */
+  profiles?: AgentProfile[];
+  /** Agents switched off in daemon.json: steps naming them fail. */
+  disabled?: Set<string>;
   allowedWorkdirs: string[];
   /** Where worktrees go, e.g. ~/.agent-relay/worktrees. */
   worktreeRoot: string;
@@ -41,6 +49,18 @@ export class AgentRunner implements StepRunner {
   constructor(private readonly options: AgentRunnerOptions) {}
 
   async run(step: AssignedStep, signal: AbortSignal, context?: StepContext): Promise<unknown> {
+    // Refuse an agent this machine doesn't have (or switched off) before touching the repo.
+    const profile = profileFor(
+      {
+        planner: this.options.planner,
+        worker: this.options.worker,
+        reviewer: this.options.reviewer,
+        profiles: this.options.profiles ?? [this.options.planner, this.options.worker, this.options.reviewer],
+        disabled: this.options.disabled ?? new Set(),
+      },
+      ROLE_FOR_STEP[step.kind],
+      step.agent,
+    );
     const repo = await resolveProject(step.projectPath, this.options.allowedWorkdirs);
     const { tip, base } = await ensureBranch(repo, step.branch);
     const worktree = await addWorktree(repo, this.options.worktreeRoot, [step.jobId, `${step.stepId}-${step.attempt}`], tip);
@@ -61,18 +81,18 @@ export class AgentRunner implements StepRunner {
     try {
       switch (step.input.kind) {
         case 'plan': {
-          const answer = await talk(this.options.planner, planPrompt(step.input), planPolicy(worktree.dir));
+          const answer = await talk(profile, planPrompt(step.input), planPolicy(worktree.dir));
           return parseJsonAnswer(answer.text);
         }
         case 'implement': {
           const input = step.input;
-          const answer = await talk(this.options.worker, implementPrompt(input), implementPolicy(worktree.dir));
+          const answer = await talk(profile, implementPrompt(input), implementPolicy(worktree.dir));
           const summary = lastParagraphs(answer.text);
           const message = `${input.reworkNotes ? 'Address review notes' : input.task.title}\n\nRelay-Job: ${step.jobId}\nRelay-Step: ${step.stepId}`;
           const { committed } = await commitAndAdvance(repo, worktree, step.branch, tip, message);
           // An implement step that changes nothing is a failed attempt: retrying is
           // cheap (local model), while reviewing an empty branch costs Claude tokens.
-          if (!committed) throw new Error(`${this.options.worker.label} changed no files. It replied: ${summary.slice(0, 300) || '(nothing)'}`);
+          if (!committed) throw new Error(`${profile.label} changed no files. It replied: ${summary.slice(0, 300) || '(nothing)'}`);
           return { summary };
         }
         case 'review': {
@@ -84,7 +104,7 @@ export class AgentRunner implements StepRunner {
             truncated: diff.length < full.length,
             commands: this.options.reviewCommands,
           });
-          const answer = await talk(this.options.reviewer, prompt, reviewPolicy(worktree.dir, this.options.reviewCommands));
+          const answer = await talk(profile, prompt, reviewPolicy(worktree.dir, this.options.reviewCommands));
           return parseJsonAnswer(answer.text);
         }
       }
@@ -119,7 +139,8 @@ export class AgentRunner implements StepRunner {
     const key = `${step.stepId}:${step.attempt}`;
     const previous = this.usage.get(key);
     this.usage.set(key, {
-      model: profile.model ?? profile.id,
+      agent: profile.id,
+      model: profile.model ?? 'default',
       inputTokens: (previous?.inputTokens ?? 0) + conversation.inputTokens,
       outputTokens: (previous?.outputTokens ?? 0) + conversation.outputTokens,
       // Claude Code prices every model as if it were Claude; a local model costs nothing.
@@ -128,9 +149,6 @@ export class AgentRunner implements StepRunner {
   }
 }
 
-function isLocal(profile: AgentProfile): boolean {
-  return Boolean(profile.ollamaUrl || /localhost|127\.0\.0\.1/.test(profile.env?.ANTHROPIC_BASE_URL ?? ''));
-}
 
 function lastParagraphs(text: string): string {
   return text.trim().slice(-4000);

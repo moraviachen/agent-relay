@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { ToolInputPreview } from '../../components/chat/ToolInputPreview';
 import { Button } from '../../components/ui/Button';
 import { formatTokens, formatUsd } from '../../lib/format';
+import { describeChoice } from '../agents';
 import { approvalsOf, FINISHED, stepsOf } from '../state';
 import { useStore } from '../store';
 import styles from '../v2.module.css';
@@ -192,6 +193,7 @@ function StepRow({ step }: { step: StepView }) {
       <div className={styles.stepTop}>
         <span>{title}</span>
         <span className={styles.muted}>
+          {step.agent && `${describeChoice({ agent: step.agent, model: step.model })} · `}
           {step.state}
           {step.attempt > 1 && ` · attempt ${step.attempt}`}
         </span>

@@ -551,3 +551,68 @@
 .spaced {
   margin-top: 20px;
 }
+
+/* --- Machines and agents ----------------------------------------------- */
+
+.roles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.roleRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 4px 8px;
+  align-items: center;
+}
+
+.roleRow .roleName {
+  grid-column: 1 / -1;
+}
+
+.roleName {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.agentList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 14px;
+}
+
+.rowLink {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 14px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+}
+
+.rowLink:active {
+  background: var(--surface-2);
+}
+
+.chevron {
+  color: var(--text-3);
+  font-size: 18px;
+}
+
+.agentsSummary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 14px;
+}

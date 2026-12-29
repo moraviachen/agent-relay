@@ -6,7 +6,7 @@ import { useStore } from '../store';
 import styles from '../v2.module.css';
 import { CopyBlock } from './CopyBlock';
 
-export function Devices({ onEnterCode }: { onEnterCode: () => void }) {
+export function Devices({ onEnterCode, onOpen }: { onEnterCode: () => void; onOpen: (id: string) => void }) {
   const { client } = useStore();
   const [devices, setDevices] = useState<DeviceView[]>();
   const [waiting, setWaiting] = useState<ConnectRequestView[]>([]);
@@ -60,33 +60,27 @@ export function Devices({ onEnterCode }: { onEnterCode: () => void }) {
         {devices?.length === 0 && <p className={styles.muted}>No machine yet. Connect one below.</p>}
         <ul className={styles.list}>
           {devices?.map((device) => (
-            <li key={device.id} className={styles.deviceRow}>
-              <span className={styles.liveDot} data-live={device.online} />
-              <span className={styles.grow}>
-                <strong>{device.name}</strong>
-                <span className={styles.muted}>
-                  {device.revokedAt
-                    ? ' · revoked'
-                    : device.online
-                      ? ' · online'
-                      : device.lastSeenAt
-                        ? ` · seen ${relativeTime(new Date(device.lastSeenAt).toISOString())}`
-                        : ' · never connected'}
+            <li key={device.id}>
+              <button className={styles.rowLink} onClick={() => onOpen(device.id)}>
+                <span className={styles.liveDot} data-live={device.online} />
+                <span className={styles.grow}>
+                  <strong>{device.name}</strong>
+                  <span className={styles.muted}>
+                    {device.revokedAt
+                      ? ' · revoked'
+                      : device.pausedAt
+                        ? ' · disconnected'
+                        : device.online
+                          ? ' · online'
+                          : device.lastSeenAt
+                            ? ` · seen ${relativeTime(new Date(device.lastSeenAt).toISOString())}`
+                            : ' · never connected'}
+                  </span>
                 </span>
-              </span>
-              {!device.revokedAt && (
-                <Button
-                  size="s"
-                  variant="danger"
-                  onClick={async () => {
-                    if (!confirm(`Revoke ${device.name}? It will be disconnected and must connect again.`)) return;
-                    await client.revoke(device.id).catch((e: Error) => setError(e.message));
-                    refresh();
-                  }}
-                >
-                  Revoke
-                </Button>
-              )}
+                <span className={styles.chevron} aria-hidden>
+                  ›
+                </span>
+              </button>
             </li>
           ))}
         </ul>
