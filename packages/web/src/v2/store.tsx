@@ -61,6 +61,7 @@ export type Route =
   | { name: 'job'; id: string }
   | { name: 'devices' }
   | { name: 'device'; id: string }
+  | { name: 'account' }
   | { name: 'connect'; code?: string };
 
 function readRoute(): Route {
@@ -72,6 +73,7 @@ function readRoute(): Route {
   const connect = params.get('connect');
   if (connect !== null) return { name: 'connect', code: connect || undefined };
   if (params.get('view') === 'devices') return { name: 'devices' };
+  if (params.get('view') === 'account') return { name: 'account' };
   return { name: 'jobs' };
 }
 
@@ -90,6 +92,8 @@ export function useRoute(): [Route, (route: Route) => void] {
           ? '?view=devices'
           : next.name === 'device'
             ? `?device=${next.id}`
+            : next.name === 'account'
+              ? '?view=account'
           : next.name === 'connect'
             ? `?connect=${encodeURIComponent(next.code ?? '')}`
             : '/';

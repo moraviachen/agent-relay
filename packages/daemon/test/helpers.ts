@@ -3,7 +3,7 @@ import { DAEMON_PROTOCOL_VERSION, DAEMON_SIGNATURE_PREFIX, ulid, type AssignedSt
 import { createRelay, type Relay } from '@relay/relay/app';
 import { openDatabase } from '@relay/relay/db';
 import WebSocket from 'ws';
-import type { DaemonConfig } from '../src/config.js';
+import type { Identity as DaemonConfig } from '../src/config.js';
 import { Daemon } from '../src/Daemon.js';
 import { signMessage } from '../src/keys.js';
 import { pairDevice } from '../src/pair.js';

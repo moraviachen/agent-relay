@@ -1,6 +1,6 @@
 import { CLOSE, ulid } from '@relay/protocol/v2';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { DaemonConfig } from '../src/config.js';
+import type { Identity as DaemonConfig } from '../src/config.js';
 import type { Daemon } from '../src/Daemon.js';
 import { generateDeviceKey } from '../src/keys.js';
 import { pairDevice } from '../src/pair.js';

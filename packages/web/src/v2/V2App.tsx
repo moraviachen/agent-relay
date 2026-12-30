@@ -3,6 +3,8 @@ import { devToken, loadAuthConfig, type AuthConfig } from './api';
 import { pendingConnect } from './connect';
 import { ConnectScreen } from './screens/Connect';
 import { MachineScreen } from './screens/Machine';
+import { AccountScreen } from './screens/Account';
+import { dismissedNotices, noticesToShow, type Notice } from './notices';
 import { Devices } from './screens/Devices';
 import { JobDetailScreen } from './screens/JobDetail';
 import { JobList } from './screens/JobList';
@@ -81,27 +83,62 @@ function Shell({ login, onSignedOut }: { login: string; onSignedOut: () => void 
           <button data-active={route.name === 'devices' || route.name === 'device' || route.name === 'connect'} onClick={() => navigate({ name: 'devices' })}>
             Macs
           </button>
-          <button
-            title={`Signed in as ${login}`}
-            onClick={async () => {
-              await client.signOut();
-              onSignedOut();
-            }}
-          >
-            Sign out
+          <button data-active={route.name === 'account'} title={`Signed in as ${login}`} onClick={() => navigate({ name: 'account' })}>
+            Account
           </button>
         </nav>
       </header>
       {!live && <div className={styles.banner}>{state.connection === 'connecting' ? 'Connecting…' : 'Reconnecting…'}</div>}
+      <SecurityBanner onReview={() => navigate({ name: 'account' })} />
       <main className={styles.main}>
         {route.name === 'jobs' && <JobList onOpen={(id) => navigate({ name: 'job', id })} />}
         {route.name === 'job' && <JobDetailScreen id={route.id} onBack={() => navigate({ name: 'jobs' })} />}
         {route.name === 'devices' && (
           <Devices onEnterCode={() => navigate({ name: 'connect' })} onOpen={(id) => navigate({ name: 'device', id })} />
         )}
+        {route.name === 'account' && <AccountScreen login={login} onSignedOut={onSignedOut} />}
         {route.name === 'device' && <MachineScreen id={route.id} onBack={() => navigate({ name: 'devices' })} />}
         {route.name === 'connect' && <ConnectScreen initialCode={route.code} onDone={() => navigate({ name: 'devices' })} />}
       </main>
+    </div>
+  );
+}
+
+/** "Was this you?": the newest sign-in or job from another browser you haven't confirmed. */
+function SecurityBanner({ onReview }: { onReview: () => void }) {
+  const { client } = useStore();
+  const [notices, setNotices] = useState<Notice[]>([]);
+
+  useEffect(() => {
+    const load = () =>
+      client.notices().then(
+        (found) => setNotices(noticesToShow(found, dismissedNotices.load())),
+        () => undefined,
+      );
+    void load();
+    const timer = window.setInterval(load, 60_000);
+    return () => window.clearInterval(timer);
+  }, [client]);
+
+  const notice = notices[0];
+  if (!notice) return null;
+  return (
+    <div className={styles.securityBanner} role="alert">
+      <span>
+        {notice.text} Not you?
+        {notices.length > 1 && <span className={styles.muted}> ({notices.length - 1} more)</span>}
+      </span>
+      <span className={styles.securityActions}>
+        <button onClick={onReview}>Review sign-ins</button>
+        <button
+          onClick={() => {
+            dismissedNotices.add([notice.key]);
+            setNotices((all) => all.slice(1));
+          }}
+        >
+          It was me
+        </button>
+      </span>
     </div>
   );
 }

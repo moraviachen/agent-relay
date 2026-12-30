@@ -616,3 +616,35 @@
   gap: 2px;
   font-size: 14px;
 }
+
+/* --- Security notices -------------------------------------------------- */
+
+.securityBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px;
+  font-size: 14px;
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.securityActions {
+  display: flex;
+  gap: 8px;
+}
+
+.securityActions button {
+  padding: 6px 10px;
+  font: 600 13px var(--font);
+  color: var(--danger);
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+  border-radius: var(--radius-s);
+}
+
+.deviceRow .badge {
+  margin-left: 6px;
+}

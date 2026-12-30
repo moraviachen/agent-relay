@@ -21,7 +21,7 @@ export function registerJobRoutes(app: FastifyInstance, store: RelayStore): void
   app.get('/api/jobs', async (request) => store.listJobs(parse(ListJobsQuery, request.query)));
 
   app.post('/api/jobs', async (request, reply) => {
-    const job = store.createJob(parse(CreateJobBody, request.body), 'user');
+    const job = store.createJob(parse(CreateJobBody, request.body), 'user', request.user?.sessionId);
     return reply.status(201).send(job);
   });
 

@@ -97,6 +97,10 @@ export class V2Client {
   disconnectDevice = (id: string) => this.post<DeviceView>(`/api/devices/${id}/disconnect`);
   reconnectDevice = (id: string) => this.post<DeviceView>(`/api/devices/${id}/reconnect`);
   deleteDevice = (id: string) => this.send<void>('DELETE', `/api/devices/${id}`);
+  sessions = () => this.json<SessionView[]>('/api/sessions');
+  endSession = (id: string) => this.send<void>('DELETE', `/api/sessions/${id}`);
+  signOutEverywhere = (keepThis: boolean) => this.post<{ ended: number }>('/api/sessions/sign-out-everywhere', { keepThis });
+  notices = () => this.json<SecurityNotices>('/api/security/notices');
   connectRequests = () => this.json<ConnectRequestView[]>('/api/devices/connect-requests');
   lookupConnect = (code: string) => this.post<ConnectRequestView>('/api/devices/connect/lookup', { code });
   approveConnect = (id: string, name?: string) =>
@@ -125,4 +129,18 @@ export class V2Client {
       body === undefined ? { method } : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
     );
   }
+}
+
+export interface SessionView {
+  id: string;
+  browser: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  current: boolean;
+}
+
+export interface SecurityNotices {
+  signIns: Array<{ sessionId: string; browser: string; at: number }>;
+  jobs: Array<{ jobId: string; prompt: string; sessionId: string; browser: string; at: number }>;
 }

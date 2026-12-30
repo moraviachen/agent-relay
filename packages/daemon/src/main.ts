@@ -4,7 +4,7 @@ import { homedir, hostname, platform } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
-import { daemonConfigPath, loadDaemonConfig, relayHome, resolveSettings, saveDaemonConfig, withNewIdentity } from './config.js';
+import { daemonConfigPath, loadDaemonConfig, moveKey, relayHome, resolveSettings, storeIdentity, withKey } from './config.js';
 import { connectDevice } from './connect.js';
 import { detectCapabilities } from './agents.js';
 import { Daemon, FATAL_CLOSE } from './Daemon.js';
@@ -17,11 +17,12 @@ import type { StepRunner } from './runners/types.js';
 const usage = `Agent Relay daemon
 
   npm run daemon -- connect <relay-url> [--name "My Mac"]   connect this machine: approve it on your phone
-                    [--no-browser] [--no-service]
+                    [--no-browser] [--no-service] [--no-keychain]
   npm run daemon -- pair <relay-url> <code> [--name "My Mac"]   or pair with a code from the app
   npm run daemon -- run            real agents: Claude plans and reviews, the local model implements
   npm run daemon -- run --fake     pretend steps (RELAY_FAKE_STEP_MS), for trying the relay
   npm run daemon -- check          ask the local model to say PONG, to test it
+  npm run daemon -- keychain       move this machine's key from daemon.json into the macOS Keychain (--undo: back)
 
 Connecting again (to another relay, or after revoking) keeps your settings in daemon.json.`;
 
@@ -37,9 +38,11 @@ switch (command) {
       process.exit(1);
     }
     try {
-      const config = withNewIdentity(await pairDevice(relayUrl, code, name), loadDaemonConfig());
-      saveDaemonConfig(config);
-      console.log(`Paired as device ${config.deviceId}. Saved to ${daemonConfigPath}. Start with: npm run daemon -- run`);
+      const { config, warning } = storeIdentity(await pairDevice(relayUrl, code, name), loadDaemonConfig(), {
+        useKeychain: !args.includes('--no-keychain'),
+      });
+      console.log(`Paired as device ${config.deviceId}. ${whereKey(config)} Start with: npm run daemon -- run`);
+      if (warning) console.log(warning);
     } catch (error) {
       console.error((error as Error).message);
       process.exit(1);
@@ -69,9 +72,9 @@ switch (command) {
           if (!args.includes('--no-browser')) openInBrowser(started.verifyUrl);
         },
       });
-      const config = withNewIdentity(identity, previous);
-      saveDaemonConfig(config);
-      console.log(`\nConnected as device ${config.deviceId}. Saved to ${daemonConfigPath}.`);
+      const { config, warning } = storeIdentity(identity, previous, { useKeychain: !args.includes('--no-keychain') });
+      console.log(`\nConnected as device ${config.deviceId}. ${whereKey(config)}`);
+      if (warning) console.log(warning);
       if (previous && previous.deviceId !== config.deviceId) {
         console.log('The old pairing stops working here; you can revoke it in the Macs tab.');
       }
@@ -83,12 +86,36 @@ switch (command) {
     }
     process.exit(0);
   }
-  case 'run': {
+  case 'keychain': {
     const config = loadDaemonConfig();
     if (!config) {
+      console.error(`Not connected yet (no ${daemonConfigPath}).`);
+      process.exit(1);
+    }
+    try {
+      const moved = moveKey(config, !args.includes('--undo'));
+      console.log(whereKey(moved));
+      console.log('Restart the daemon to use it: npm run daemon:service -- restart');
+    } catch (error) {
+      console.error((error as Error).message);
+      process.exit(1);
+    }
+    break;
+  }
+  case 'run': {
+    const stored = loadDaemonConfig();
+    if (!stored) {
       console.error(`Not paired yet (no ${daemonConfigPath}).\n\n${usage}`);
       process.exit(1);
     }
+    let config: ReturnType<typeof withKey>;
+    try {
+      config = withKey(stored);
+    } catch (error) {
+      console.error((error as Error).message);
+      process.exit(1);
+    }
+    console.log(`[daemon] key: ${stored.keyStore === 'keychain' ? 'macOS Keychain' : `${daemonConfigPath} (move it to the Keychain: npm run daemon -- keychain)`}`);
     let runner: StepRunner;
     if (args.includes('--fake')) {
       runner = new FakeRunner(Number(process.env.RELAY_FAKE_STEP_MS ?? 3000));
@@ -188,4 +215,10 @@ async function offerService(skip: boolean): Promise<void> {
   } else {
     console.log('Start it with: npm run daemon -- run');
   }
+}
+
+function whereKey(config: { keyStore?: string }): string {
+  return config.keyStore === 'keychain'
+    ? `Its private key is in the macOS Keychain; settings are in ${daemonConfigPath}.`
+    : `Saved to ${daemonConfigPath} (readable only by you).`;
 }

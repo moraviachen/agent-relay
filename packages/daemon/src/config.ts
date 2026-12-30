@@ -3,14 +3,17 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { defaultAgents, type AgentProfile } from '@relay/agents';
 import type { Role } from '@relay/protocol/v2';
+import { macKeychain, type Keychain } from './keychain.js';
 import { DEFAULT_REVIEW_COMMANDS } from './policy.js';
 
 /** What the daemon remembers after pairing, plus optional settings. Lives next to v1's config.json. */
 export interface DaemonConfig {
   relayUrl: string;
   deviceId: string;
-  /** PEM. Readable only by you (0600). Milestone 5 moves it to the macOS Keychain. */
-  privateKey: string;
+  /** PEM, readable only by you (0600). Absent when `keyStore` is "keychain". */
+  privateKey?: string;
+  /** "keychain": the private key is in the macOS Keychain, not in this file. */
+  keyStore?: 'keychain';
   /** Folders jobs may run in. Default ~/Projects (deliberately not v1's list: the relay is on the internet). */
   allowedWorkdirs?: string[];
   /** Commands the reviewer may run (prefix match, no chaining). */
@@ -38,8 +41,72 @@ export function loadDaemonConfig(path = daemonConfigPath): DaemonConfig | undefi
  * The identity from a new pairing or connect, keeping your own settings
  * (allowed folders, review commands, roles, timeouts) from the old file.
  */
-export function withNewIdentity(identity: Pick<DaemonConfig, 'relayUrl' | 'deviceId' | 'privateKey'>, previous?: DaemonConfig): DaemonConfig {
-  return { ...previous, ...identity };
+export function withNewIdentity(identity: Identity, previous?: DaemonConfig): DaemonConfig {
+  const { keyStore: _old, ...settings } = previous ?? ({} as DaemonConfig);
+  return { ...settings, ...identity };
+}
+
+/** What a pairing or connect produces. */
+export interface Identity {
+  relayUrl: string;
+  deviceId: string;
+  privateKey: string;
+}
+
+/** The config with its private key in hand, wherever it's kept. */
+export function withKey(config: DaemonConfig, keychain: Keychain = macKeychain()): DaemonConfig & { privateKey: string } {
+  if (config.keyStore === 'keychain') return { ...config, privateKey: keychain.read(config.deviceId) };
+  if (!config.privateKey) throw new Error(`No private key in ${daemonConfigPath}. Connect again: npm run daemon -- connect <relay-url>`);
+  return config as DaemonConfig & { privateKey: string };
+}
+
+/**
+ * Saves a new identity, keeping your settings. On a Mac the key goes to the
+ * Keychain (unless `useKeychain` is false); if that fails, it stays in the
+ * file and `warning` says why. A key the old identity kept in the Keychain is removed.
+ */
+export function storeIdentity(
+  identity: Identity,
+  previous: DaemonConfig | undefined,
+  options: { useKeychain: boolean; keychain?: Keychain; path?: string },
+): { config: DaemonConfig; warning?: string } {
+  const keychain = options.keychain ?? macKeychain();
+  let config = withNewIdentity(identity, previous);
+  let warning: string | undefined;
+  if (options.useKeychain && keychain.available()) {
+    try {
+      keychain.save(identity.deviceId, identity.privateKey);
+      const { privateKey: _key, ...rest } = config;
+      config = { ...rest, keyStore: 'keychain' };
+    } catch (error) {
+      warning = `Kept the key in daemon.json: ${(error as Error).message}`;
+    }
+  }
+  saveDaemonConfig(config, options.path);
+  if (previous?.keyStore === 'keychain' && previous.deviceId !== identity.deviceId) keychain.remove(previous.deviceId);
+  return { config, ...(warning ? { warning } : {}) };
+}
+
+/** Moves the key from daemon.json into the Keychain (or back, with `toKeychain` false). */
+export function moveKey(config: DaemonConfig, toKeychain: boolean, options: { keychain?: Keychain; path?: string } = {}): DaemonConfig {
+  const keychain = options.keychain ?? macKeychain();
+  if (toKeychain) {
+    if (config.keyStore === 'keychain') return config;
+    if (!keychain.available()) throw new Error('The Keychain is only available on macOS.');
+    if (!config.privateKey) throw new Error('daemon.json has no key to move.');
+    keychain.save(config.deviceId, config.privateKey);
+    const { privateKey: _key, ...rest } = config;
+    const next: DaemonConfig = { ...rest, keyStore: 'keychain' };
+    saveDaemonConfig(next, options.path);
+    return next;
+  }
+  if (config.keyStore !== 'keychain') return config;
+  const privateKey = keychain.read(config.deviceId);
+  const { keyStore: _store, ...rest } = config;
+  const next: DaemonConfig = { ...rest, privateKey };
+  saveDaemonConfig(next, options.path);
+  keychain.remove(config.deviceId);
+  return next;
 }
 
 export function saveDaemonConfig(config: DaemonConfig, path = daemonConfigPath): void {

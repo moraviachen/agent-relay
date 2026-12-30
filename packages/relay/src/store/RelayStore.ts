@@ -156,6 +156,8 @@ export class RelayStore {
   createJob(
     body: Pick<CreateJobBody, 'projectId' | 'prompt' | 'agents'> & { autopilot?: boolean },
     actor: string,
+    /** The sign-in that started it (for "a job was started from another browser" notices). */
+    session?: string,
   ): JobDetail {
     return this.write(() => {
       const project = this.db.prepare('SELECT device_id FROM projects WHERE id = ?').get(body.projectId) as
@@ -168,10 +170,21 @@ export class RelayStore {
       const id = ulid(now);
       const row = this.db
         .prepare(
-          `INSERT INTO jobs (id, project_id, prompt, state, autopilot, branch, agents, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+          `INSERT INTO jobs (id, project_id, prompt, state, autopilot, branch, agents, created_session, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
         )
-        .get(id, body.projectId, body.prompt, next.state, next.autopilot ? 1 : 0, branchFor(id), agents ? JSON.stringify(agents) : null, now, now) as unknown as JobRow;
+        .get(
+          id,
+          body.projectId,
+          body.prompt,
+          next.state,
+          next.autopilot ? 1 : 0,
+          branchFor(id),
+          agents ? JSON.stringify(agents) : null,
+          session && session !== 'dev-token' ? session : null,
+          now,
+          now,
+        ) as unknown as JobRow;
       this.emitJob(row, actor);
       for (const command of commands) this.run(command, row.id, actor, undefined);
       return this.detail(row.id);

@@ -185,6 +185,16 @@ machine itself, so the relay can't use it, add to `~/.agent-relay/daemon.json`:
 "agents": { "local": { "enabled": false } }
 ```
 
+**Your sign-ins.** The **Account** tab lists every browser signed in to the
+relay. Sign out any of them, or everywhere at once. If another browser signs in
+or starts a job, the app shows **"Not you?"** at the top until you confirm it
+was you.
+
+**The machine's key.** On a Mac, `connect` and `pair` keep the machine's private
+key in the macOS Keychain rather than in `daemon.json`. An older install can move
+its key across with `npm run daemon -- keychain` (and back with `--undo`); then
+restart the daemon. `--no-keychain` keeps it in the file.
+
 From the same screen you can **Disconnect** a machine for a while (it stays
 paired and takes no work; **Reconnect** brings it back within about 30 seconds),
 **Revoke** it for good, and **Delete** a revoked one. A project belongs to the
@@ -258,6 +268,8 @@ part with curl.
 | `POST /api/jobs/:id/approvals/:approvalId` | Allow or deny an agent's tool request |
 | `GET /auth/github`, `POST /auth/logout`, `GET /api/me` | Sign in with GitHub (allowed accounts only) / sign out / who you are |
 | `GET /auth/config` | Which ways to sign in are on (for the sign-in page) |
+| `GET /api/sessions`, `DELETE /api/sessions/:id`, `POST /api/sessions/sign-out-everywhere` | Your sign-ins / end one / end all (`{"keepThis": true}` keeps this one) |
+| `GET /api/security/notices` | Sign-ins and jobs from other browsers in the last 7 days |
 | `GET /` and other pages | The phone app, when `packages/web/dist` is built (`RELAY_WEB_DIST` to point elsewhere) |
 | `GET /daemon` (WebSocket) | Where daemons connect: challenge, signed hello, then steps, heartbeats and acks |
 | `POST /api/dev/claim`, `/api/dev/steps/:id/start\|succeed\|fail`, `/api/dev/expire` | Act as a daemon (only with `RELAY_DEV_ENDPOINTS=1`, which `relay:dev` sets) |

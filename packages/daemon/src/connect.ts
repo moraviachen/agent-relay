@@ -8,7 +8,7 @@
 import { arch as cpuArch, platform } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CONNECT_SIGNATURE_PREFIX, type PollConnectView, type StartConnectView } from '@relay/protocol/v2';
-import type { DaemonConfig } from './config.js';
+import type { Identity } from './config.js';
 import { generateDeviceKey, signMessage } from './keys.js';
 
 export interface ConnectOptions {
@@ -23,7 +23,7 @@ export interface ConnectOptions {
 
 export class ConnectRefused extends Error {}
 
-export async function connectDevice(relayUrl: string, options: ConnectOptions): Promise<DaemonConfig> {
+export async function connectDevice(relayUrl: string, options: ConnectOptions): Promise<Identity> {
   const base = relayUrl.replace(/\/+$/, '');
   const http = options.fetch ?? fetch;
   const key = generateDeviceKey();

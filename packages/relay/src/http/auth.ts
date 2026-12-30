@@ -36,7 +36,7 @@ export interface AuthOptions {
 
 declare module 'fastify' {
   interface FastifyRequest {
-    user?: SessionUser | { userId: 'dev-token'; githubId: 0; login: 'dev-token' };
+    user?: SessionUser | { userId: 'dev-token'; githubId: 0; login: 'dev-token'; sessionId: 'dev-token' };
   }
 }
 
@@ -54,7 +54,7 @@ export function registerAuth(app: FastifyInstance, store: AuthStore, options: Au
     if (bearer && devToken) {
       const given = Buffer.from(bearer);
       if (given.length === devToken.length && timingSafeEqual(given, devToken)) {
-        request.user = { userId: 'dev-token', githubId: 0, login: 'dev-token' };
+        request.user = { userId: 'dev-token', githubId: 0, login: 'dev-token', sessionId: 'dev-token' };
         return;
       }
     }
@@ -75,6 +75,33 @@ export function registerAuth(app: FastifyInstance, store: AuthStore, options: Au
     store.signOut(readCookie(request.headers.cookie, SESSION_COOKIE));
     return reply.header('set-cookie', cookie(SESSION_COOKIE, '', { maxAgeSeconds: 0, secure })).send({ ok: true });
   });
+
+  // --- Your sign-ins ------------------------------------------------------------
+  // The dev token isn't a sign-in; with it, these act on every user's sessions.
+  const owner = (request: FastifyRequest) => (request.user!.userId === 'dev-token' ? null : request.user!.userId);
+  const clearCookie = (reply: FastifyReply) => reply.header('set-cookie', cookie(SESSION_COOKIE, '', { maxAgeSeconds: 0, secure }));
+
+  app.get('/api/sessions', async (request) =>
+    store.listSessions(owner(request)).map((session) => ({ ...session, current: session.id === request.user!.sessionId })),
+  );
+
+  app.delete<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
+    if (!store.endSession(owner(request), request.params.id)) throw new HttpError(404, 'not_found', 'No such sign-in');
+    request.log.info('ended a sign-in');
+    if (request.params.id === request.user!.sessionId) clearCookie(reply);
+    return reply.status(204).send();
+  });
+
+  /** Ends every sign-in, this one too unless `keepThis`. */
+  app.post<{ Body: { keepThis?: boolean } }>('/api/sessions/sign-out-everywhere', async (request, reply) => {
+    const keepThis = request.body?.keepThis === true && request.user!.sessionId !== 'dev-token';
+    const ended = store.endAllSessions(owner(request), keepThis ? request.user!.sessionId : undefined);
+    request.log.warn(`signed out everywhere (${ended} sign-in(s) ended)`);
+    if (!keepThis) clearCookie(reply);
+    return { ended };
+  });
+
+  app.get('/api/security/notices', async (request) => store.notices(owner(request), request.user!.sessionId, 7 * 24 * 3_600_000));
 
   const github = options.github;
   if (!github) return;
@@ -118,7 +145,8 @@ export function registerAuth(app: FastifyInstance, store: AuthStore, options: Au
         request.log.warn(`refused sign-in from GitHub account ${account.id}`);
         return page(reply, 403, `The GitHub account ${account.login} isn't allowed on this relay.`);
       }
-      const session = store.signIn(account.id, account.login, ttlMs);
+      const session = store.signIn(account.id, account.login, ttlMs, request.headers['user-agent']);
+      request.log.info(`signed in GitHub account ${account.login}`);
       return reply
         .header('set-cookie', [
           cookie(SESSION_COOKIE, session, { maxAgeSeconds: Math.floor(ttlMs / 1000), secure }),
