@@ -8,6 +8,7 @@ import type { Db } from './db/database.js';
 import { DaemonHub, type HubOptions } from './hub/DaemonHub.js';
 import { registerAuth, type AuthOptions } from './http/auth.js';
 import { registerErrorHandler } from './http/errors.js';
+import { registerChatRoutes } from './http/routes/chats.js';
 import { registerDevRoutes } from './http/routes/dev.js';
 import { PUBLIC_DEVICE_ROUTES, registerDeviceRoutes } from './http/routes/devices.js';
 import { registerEventRoutes } from './http/routes/events.js';
@@ -82,6 +83,7 @@ export function createRelay(options: RelayOptions): Relay {
     scope.get('/healthz', async () => ({ ok: true, daemonProtocol: DAEMON_PROTOCOL_VERSION }));
     registerAuth(scope, auth, authOptions);
     registerJobRoutes(scope, store);
+    registerChatRoutes(scope, store, hub);
     registerDeviceRoutes(scope, devices, hub, authOptions.publicUrl);
     registerEventRoutes(scope, store, options.sseHeartbeatMs);
     if (options.devEndpoints) registerDevRoutes(scope, store);

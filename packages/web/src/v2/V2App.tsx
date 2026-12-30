@@ -4,6 +4,8 @@ import { pendingConnect } from './connect';
 import { ConnectScreen } from './screens/Connect';
 import { MachineScreen } from './screens/Machine';
 import { AccountScreen } from './screens/Account';
+import { ChatScreen } from './screens/Chat';
+import { ChatList } from './screens/Chats';
 import { dismissedNotices, noticesToShow, type Notice } from './notices';
 import { Devices } from './screens/Devices';
 import { JobDetailScreen } from './screens/JobDetail';
@@ -80,6 +82,9 @@ function Shell({ login, onSignedOut }: { login: string; onSignedOut: () => void 
           <button data-active={route.name === 'jobs' || route.name === 'job'} onClick={() => navigate({ name: 'jobs' })}>
             Jobs
           </button>
+          <button data-active={route.name === 'chats' || route.name === 'chat'} onClick={() => navigate({ name: 'chats' })}>
+            Chats
+          </button>
           <button data-active={route.name === 'devices' || route.name === 'device' || route.name === 'connect'} onClick={() => navigate({ name: 'devices' })}>
             Macs
           </button>
@@ -97,6 +102,8 @@ function Shell({ login, onSignedOut }: { login: string; onSignedOut: () => void 
           <Devices onEnterCode={() => navigate({ name: 'connect' })} onOpen={(id) => navigate({ name: 'device', id })} />
         )}
         {route.name === 'account' && <AccountScreen login={login} onSignedOut={onSignedOut} />}
+        {route.name === 'chats' && <ChatList onOpen={(id) => navigate({ name: 'chat', id })} />}
+        {route.name === 'chat' && <ChatScreen id={route.id} onBack={() => navigate({ name: 'chats' })} />}
         {route.name === 'device' && <MachineScreen id={route.id} onBack={() => navigate({ name: 'devices' })} />}
         {route.name === 'connect' && <ConnectScreen initialCode={route.code} onDone={() => navigate({ name: 'devices' })} />}
       </main>

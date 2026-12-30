@@ -266,6 +266,7 @@ export class DeviceStore {
       if (!row) throw new StoreError('not_found', `no device ${deviceId}`);
       if (row.revoked_at === null) throw new StoreError('conflict', 'Revoke the machine before deleting it.');
       this.db.prepare('UPDATE projects SET device_id = NULL WHERE device_id = ?').run(deviceId);
+      this.db.prepare('UPDATE chats SET device_id = NULL WHERE device_id = ?').run(deviceId);
       this.db.prepare('UPDATE pairing_codes SET device_id = NULL WHERE device_id = ?').run(deviceId);
       this.db.prepare('UPDATE connect_requests SET device_id = NULL WHERE device_id = ?').run(deviceId);
       this.db.prepare('DELETE FROM machine_settings WHERE device_id = ?').run(deviceId);

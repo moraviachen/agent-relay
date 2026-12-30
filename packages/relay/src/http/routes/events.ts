@@ -38,6 +38,11 @@ export function registerEventRoutes(app: FastifyInstance, store: RelayStore, hea
     raw.write('retry: 3000\n\n');
 
     const send = (event: RelayEventV2) => {
+      if (event.type === 'chat.message.progress') {
+        // Live only: no id, so it never moves the client's resume point.
+        raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        return;
+      }
       if (event.seq <= last) return;
       last = event.seq;
       raw.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);

@@ -4,14 +4,15 @@ import { homedir, hostname, platform } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
-import { daemonConfigPath, loadDaemonConfig, moveKey, relayHome, resolveSettings, storeIdentity, withKey } from './config.js';
+import { daemonConfigPath, defaultChatRoot, loadDaemonConfig, moveKey, relayHome, resolveSettings, storeIdentity, withKey } from './config.js';
 import { connectDevice } from './connect.js';
 import { detectCapabilities } from './agents.js';
 import { Daemon, FATAL_CLOSE } from './Daemon.js';
 import { pairDevice } from './pair.js';
 import { checkModel } from './check.js';
 import { AgentRunner, defaultLogDir, defaultWorktreeRoot } from './runners/agent.js';
-import { FakeRunner } from './runners/fake.js';
+import { AgentChatRunner } from './runners/chat.js';
+import { FakeChatRunner, FakeRunner } from './runners/fake.js';
 import type { StepRunner } from './runners/types.js';
 
 const usage = `Agent Relay daemon
@@ -142,9 +143,13 @@ switch (command) {
       }
     }
     const settings = resolveSettings(config);
-    const daemon = new Daemon({ ...config, runner, capabilities: () => detectCapabilities(settings) });
+    const chat = args.includes('--fake')
+      ? new FakeChatRunner()
+      : new AgentChatRunner({ profiles: settings.profiles, disabled: settings.disabled, chatRoot: defaultChatRoot(relayHome) });
+    const daemon = new Daemon({ ...config, runner, chat, capabilities: () => detectCapabilities(settings) });
     daemon.on('ready', () => console.log(`[daemon] connected to ${config.relayUrl}`));
     daemon.on('assigned', (step) => console.log(`[daemon] ${step.kind} step ${step.stepId} (attempt ${step.attempt})`));
+    daemon.on('chat', (turn) => console.log(`[daemon] chat reply ${turn.turnId} (${turn.agent.agent}${turn.agent.model ? ` ${turn.agent.model}` : ''})`));
     daemon.on('asking', (step, request) =>
       console.log(`[daemon] ${step.kind} step wants ${request.tool} ${JSON.stringify(request.input).slice(0, 120)}: waiting for your answer`),
     );

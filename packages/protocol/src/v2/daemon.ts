@@ -57,12 +57,26 @@ export type AssignedStep = z.infer<typeof AssignedStep>;
 const msg = <T extends string, P extends z.ZodType>(type: T, payload: P) =>
   Envelope.extend({ type: z.literal(type), payload });
 
+/** One reply in a chat (protocol 3): no project, no tools, the agent's conversation resumed. */
+export const ChatTurn = z.object({
+  turnId: Ulid,
+  chatId: Ulid,
+  agent: AgentChoice,
+  /** Your latest message. Earlier ones are in the agent's own resumed conversation. */
+  prompt: z.string().min(1).max(50_000),
+  /** From the previous reply, to continue the same conversation. */
+  resumeId: z.string().max(200).optional(),
+});
+export type ChatTurn = z.infer<typeof ChatTurn>;
+
 export const ServerMessage = z.discriminatedUnion('type', [
   msg('challenge', z.object({ nonce: z.string().min(16) })),
   msg('welcome', z.object({ deviceId: Ulid, heartbeatMs: z.number().int().min(1), leaseMs: z.number().int().min(1) })),
   msg('assign_step', AssignedStep),
   msg('cancel_step', RunningStep.extend({ reason: z.string() })),
   msg('approval_decision', ApprovalDecisionPayload()),
+  msg('chat_turn', ChatTurn),
+  msg('cancel_chat_turn', z.object({ turnId: Ulid, reason: z.string() })),
   Ack,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;
@@ -89,6 +103,21 @@ export const StepResult = z.discriminatedUnion('outcome', [
     retryAt: z.number().int().optional(),
   }),
 ]);
+
+/** The reply so far, while it's being written. Sent a few times a second at most; not acknowledged. */
+export const ChatProgress = z.object({ turnId: Ulid, text: z.string().max(200_000) });
+
+export const ChatResult = z.discriminatedUnion('outcome', [
+  z.object({
+    turnId: Ulid,
+    outcome: z.literal('succeeded'),
+    text: z.string().max(200_000),
+    resumeId: z.string().max(200).optional(),
+    usage: UsageReport.optional(),
+  }),
+  z.object({ turnId: Ulid, outcome: z.literal('failed'), error: z.string().min(1).max(4000), usage: UsageReport.optional() }),
+]);
+export type ChatResult = z.infer<typeof ChatResult>;
 
 /** An agent wants to use a tool the Mac's rules don't allow by themselves: ask the phone. */
 export const ApprovalRequest = RunningStep.extend({
@@ -131,6 +160,8 @@ export const DaemonMessage = z.discriminatedUnion('type', [
   msg('approval_request', ApprovalRequest),
   /** What agents the machine has (on every connect, and when that changes). */
   msg('capabilities', Capabilities),
+  msg('chat_progress', ChatProgress),
+  msg('chat_result', ChatResult),
   Ack,
 ]);
 export type DaemonMessage = z.infer<typeof DaemonMessage>;

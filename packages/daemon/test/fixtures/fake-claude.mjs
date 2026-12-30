@@ -22,7 +22,29 @@ function reply(text) {
         modelUsage: { fake: { inputTokens: 100, outputTokens: 20, costUSD: 0.01 } } });
 }
 
+const argv = process.argv.slice(2);
+const flag = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
+const resumed = flag('--resume');
+
+/** Chat replies stream word by word, like Claude Code with --include-partial-messages. */
+async function chat(prompt) {
+  log({ chat: prompt, cwd: process.cwd(), resumed: resumed ?? null, tools: flag('--tools') ?? null,
+        disallowed: flag('--disallowedTools') ?? null, strictMcp: argv.includes('--strict-mcp-config') });
+  const behavior = await ask('Bash', { command: 'ls' });
+  const text = `${resumed ? 'Again' : 'Hi'}: ${prompt.slice(5).trim()} (Bash ${behavior})`;
+  const id = `msg-${++n}`;
+  out({ type: 'stream_event', event: { type: 'message_start', message: { id } } });
+  for (const word of text.split(/(?<= )/)) {
+    out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: word } } });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  out({ type: 'assistant', message: { id, content: [{ type: 'text', text }] } });
+  out({ type: 'result', subtype: 'success', is_error: false, result: text, total_cost_usd: 0.002,
+        modelUsage: { fake: { inputTokens: 30, outputTokens: 8, costUSD: 0.002 } } });
+}
+
 async function handle(prompt) {
+  if (prompt.startsWith('chat:')) return chat(prompt);
   if (prompt.includes('connection check')) return reply('PONG');
   if (process.env.FAKE_RATE_LIMIT) {
     out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600 } });
@@ -55,7 +77,11 @@ async function handle(prompt) {
   return reply('I did not understand.');
 }
 
-out({ type: 'system', subtype: 'init', session_id: 'fake-session' });
+if (resumed === 'gone') {
+  process.stderr.write('No conversation found with session ID: gone\n');
+  process.exit(1);
+}
+out({ type: 'system', subtype: 'init', session_id: resumed ?? 'fake-session' });
 createInterface({ input: process.stdin }).on('line', (line) => {
   if (!line.trim()) return;
   const message = JSON.parse(line);

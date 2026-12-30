@@ -185,6 +185,16 @@ machine itself, so the relay can't use it, add to `~/.agent-relay/daemon.json`:
 "agents": { "local": { "enabled": false } }
 ```
 
+**Chats.** The **Chats** tab talks to one agent on one machine with no project
+and no tools: for quick questions, or to check that an agent works. Pick the
+machine, the agent and the model, then type. The reply streams in as it's
+written, and each message continues the agent's own conversation. The agent runs
+in an empty folder of its own (`~/.agent-relay/chats/<chat>`) with every tool
+removed and your MCP servers not loaded, so it can't read or change your files.
+One reply runs at a time per machine. If the machine disconnects mid-reply, the
+reply fails with what it had written so far and a **Send again** button.
+`npm run daemon -- run --fake` answers chats with an echo, no agent needed.
+
 **Your sign-ins.** The **Account** tab lists every browser signed in to the
 relay. Sign out any of them, or everywhere at once. If another browser signs in
 or starts a job, the app shows **"Not you?"** at the top until you confirm it

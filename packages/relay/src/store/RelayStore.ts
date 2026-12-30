@@ -20,11 +20,20 @@ import type {
   Task,
   UsageReport,
 } from '@relay/protocol/v2';
-import { ROLE_FOR_STEP, type RoleChoices } from '@relay/protocol/v2';
+import { ROLE_FOR_STEP, whyNot, type RoleChoices } from '@relay/protocol/v2';
+import type {
+  ChatDetail,
+  ChatMessageState,
+  ChatMessageView,
+  ChatResult,
+  ChatTurn,
+  ChatView,
+  CreateChatBody,
+} from '@relay/protocol/v2';
 import { transaction, type Db } from '../db/database.js';
 import { createJob, decide, MAX_ATTEMPTS, type Command, type JobInput, type JobSnapshot } from '../orchestrator/machine.js';
 import { ulid } from '../ulid.js';
-import { resolveJobAgents } from './machines.js';
+import { machineAgents, resolveJobAgents } from './machines.js';
 
 export type StoreErrorCode = 'not_found' | 'conflict' | 'stale_attempt' | 'unauthorized' | 'invalid';
 
@@ -117,6 +126,8 @@ export class RelayStore {
   private readonly listeners = new Set<Listener>();
   /** Events written by the current transaction, published after it commits. */
   private pending: RelayEventV2[] = [];
+  /** Chat replies being written: turn id -> the text so far (live only). */
+  private readonly streaming = new Map<string, string>();
 
   constructor(
     private readonly db: Db,
@@ -492,6 +503,268 @@ export class RelayStore {
   }
 
   // -------------------------------------------------------------------------
+  // Chats: one agent on one machine, no project, no tools. Each reply is a
+  // "turn" (an assistant message) handed to the chat's machine; one at a time.
+  // -------------------------------------------------------------------------
+
+  createChat(body: CreateChatBody, actor: string): ChatDetail {
+    return this.write(() => {
+      const deviceId = body.deviceId ?? soleActiveDevice(this.db);
+      if (!deviceId) throw new StoreError('invalid', 'Pick the machine to chat on.');
+      const device = this.db.prepare('SELECT revoked_at FROM devices WHERE id = ?').get(deviceId) as { revoked_at: number | null } | undefined;
+      if (!device) throw new StoreError('not_found', `no device ${deviceId}`);
+      if (device.revoked_at !== null) throw new StoreError('conflict', 'That machine was revoked.');
+      const machine = machineAgents(this.db, deviceId);
+      const capabilities = machine.agents ? { os: machine.os ?? '', arch: machine.arch ?? '', agents: machine.agents } : null;
+      const offered = machine.agents?.find((a) => a.id === body.agent.agent);
+      const problem =
+        whyNot(body.agent, capabilities, machine.settings.localEnabled) ??
+        (offered && !offered.available ? `${offered.label} isn't available on this machine${offered.reason ? `: ${offered.reason}` : ''}` : undefined);
+      if (problem) throw new StoreError('invalid', problem.charAt(0).toUpperCase() + problem.slice(1));
+      const now = this.now();
+      const id = ulid(now);
+      const title = body.text.replace(/\s+/g, ' ').trim().slice(0, 80);
+      const row = this.db
+        .prepare('INSERT INTO chats (id, device_id, agent, model, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *')
+        .get(id, deviceId, body.agent.agent, body.agent.model ?? null, title, now, now) as unknown as ChatRow;
+      this.addTurn(row, body.text, actor);
+      return this.chatDetail(id);
+    });
+  }
+
+  sendChatMessage(chatId: string, text: string, actor: string): ChatDetail {
+    return this.write(() => {
+      const chat = this.requireChat(chatId);
+      if (this.openTurn(chatId)) throw new StoreError('conflict', 'Wait for the reply before sending another message.');
+      this.addTurn(chat, text, actor);
+      return this.chatDetail(chatId);
+    });
+  }
+
+  /** Sends the same message again after a failed reply. */
+  retryChatTurn(chatId: string, turnId: string, actor: string): ChatDetail {
+    return this.write(() => {
+      this.requireChat(chatId);
+      const turn = this.db.prepare("SELECT * FROM chat_messages WHERE id = ? AND chat_id = ? AND role = 'assistant'").get(turnId, chatId) as
+        | ChatMessageRow
+        | undefined;
+      if (!turn) throw new StoreError('not_found', `no reply ${turnId}`);
+      if (turn.state !== 'failed' && turn.state !== 'cancelled') throw new StoreError('conflict', 'Only a failed reply can be tried again.');
+      if (this.openTurn(chatId)) throw new StoreError('conflict', 'A reply is already on its way.');
+      const row = this.db
+        .prepare(
+          `UPDATE chat_messages SET state = 'queued', text = '', error = NULL, device_id = NULL, started_at = NULL, updated_at = ?
+            WHERE id = ? RETURNING *`,
+        )
+        .get(this.now(), turnId) as unknown as ChatMessageRow;
+      this.emitMessage(row, actor);
+      this.touchChat(chatId, actor);
+      return this.chatDetail(chatId);
+    });
+  }
+
+  /** Returns the replies machines were writing, so they can be told to stop. */
+  deleteChat(chatId: string, actor: string): Array<{ turnId: string; deviceId: string }> {
+    return this.write(() => {
+      this.requireChat(chatId);
+      const now = this.now();
+      const running = this.db
+        .prepare("UPDATE chat_messages SET state = 'cancelled', updated_at = ? WHERE chat_id = ? AND state IN ('queued','running') RETURNING *")
+        .all(now, chatId) as unknown as ChatMessageRow[];
+      for (const row of running) this.emitMessage(row, actor);
+      const chat = this.db.prepare('UPDATE chats SET deleted_at = ?, updated_at = ? WHERE id = ? RETURNING *').get(now, now, chatId) as unknown as ChatRow;
+      this.emitChat(chat, actor);
+      return running.filter((r) => r.device_id).map((r) => ({ turnId: r.id, deviceId: r.device_id! }));
+    });
+  }
+
+  listChats(limit = 100): ChatView[] {
+    const rows = this.db
+      .prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT ?')
+      .all(limit) as unknown as ChatRow[];
+    return rows.map((row) => this.chatView(row));
+  }
+
+  getChat(chatId: string): ChatDetail | undefined {
+    const row = this.db.prepare('SELECT * FROM chats WHERE id = ? AND deleted_at IS NULL').get(chatId) as ChatRow | undefined;
+    return row ? this.chatDetail(chatId) : undefined;
+  }
+
+  /** The next reply this machine should write, if any (one at a time per machine). */
+  claimChatTurn(deviceId: string): ChatTurn | undefined {
+    return this.write(() => {
+      const busy = this.db
+        .prepare("SELECT 1 FROM chat_messages WHERE role = 'assistant' AND state = 'running' AND device_id = ?")
+        .get(deviceId);
+      if (busy) return undefined;
+      const now = this.now();
+      const row = this.db
+        .prepare(
+          `UPDATE chat_messages SET state = 'running', device_id = ?, started_at = ?, updated_at = ?
+            WHERE id = (
+              SELECT m.id FROM chat_messages m JOIN chats c ON c.id = m.chat_id
+               WHERE m.role = 'assistant' AND m.state = 'queued' AND c.deleted_at IS NULL AND c.device_id = ?
+               ORDER BY m.created_at LIMIT 1)
+            RETURNING *`,
+        )
+        .get(deviceId, now, now, deviceId) as unknown as ChatMessageRow | undefined;
+      if (!row) return undefined;
+      this.emitMessage(row, `device:${deviceId}`);
+      const chat = this.requireChat(row.chat_id);
+      const prompt = this.db
+        .prepare("SELECT text FROM chat_messages WHERE chat_id = ? AND role = 'user' AND seq < ? ORDER BY seq DESC LIMIT 1")
+        .get(row.chat_id, row.seq) as { text: string };
+      return {
+        turnId: row.id,
+        chatId: row.chat_id,
+        agent: { agent: chat.agent, ...(chat.model ? { model: chat.model } : {}) },
+        prompt: prompt.text,
+        ...(chat.resume_id ? { resumeId: chat.resume_id } : {}),
+      };
+    });
+  }
+
+  /**
+   * The reply so far. Kept in memory and published live, never written to the
+   * database (the finished reply is). Ignored unless this machine is writing that turn.
+   */
+  chatProgress(deviceId: string, turnId: string, text: string): void {
+    const row = this.db
+      .prepare("SELECT chat_id FROM chat_messages WHERE id = ? AND state = 'running' AND device_id = ?")
+      .get(turnId, deviceId) as { chat_id: string } | undefined;
+    if (!row) return;
+    this.streaming.set(turnId, text);
+    this.pending.push({
+      seq: this.latestEventSeq(),
+      type: 'chat.message.progress',
+      actor: `device:${deviceId}`,
+      at: this.now(),
+      chatId: row.chat_id,
+      messageId: turnId,
+      text,
+    });
+    if (!this.db.isTransaction) this.flush();
+  }
+
+  finishChatTurn(deviceId: string, result: ChatResult): void {
+    this.write(() => {
+      const turn = this.db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(result.turnId) as ChatMessageRow | undefined;
+      if (!turn) throw new StoreError('not_found', `no reply ${result.turnId}`);
+      if (turn.state !== 'running' || turn.device_id !== deviceId) throw new StoreError('stale_attempt', 'That reply is no longer expected from this machine.');
+      const now = this.now();
+      const usage = result.usage;
+      const row = this.db
+        .prepare(
+          `UPDATE chat_messages SET state = ?, text = ?, error = ?, device_id = NULL, updated_at = ?,
+                  input_tokens = ?, output_tokens = ?, cost_usd = ?
+            WHERE id = ? RETURNING *`,
+        )
+        .get(
+          result.outcome === 'succeeded' ? 'done' : 'failed',
+          result.outcome === 'succeeded' ? result.text : (this.streaming.get(turn.id) ?? turn.text),
+          result.outcome === 'failed' ? result.error : null,
+          now,
+          usage?.inputTokens ?? null,
+          usage?.outputTokens ?? null,
+          usage?.costUsd ?? null,
+          turn.id,
+        ) as unknown as ChatMessageRow;
+      if (result.outcome === 'succeeded' && result.resumeId) {
+        this.db.prepare('UPDATE chats SET resume_id = ? WHERE id = ?').run(result.resumeId, turn.chat_id);
+      }
+      this.emitMessage(row, `device:${deviceId}`);
+      this.touchChat(turn.chat_id, `device:${deviceId}`);
+    });
+  }
+
+  /** Replies a machine was writing when it went away, or that took too long, fail (you can send them again). */
+  failChatTurns(filter: { deviceId?: string; startedBefore?: number }, reason: string): number {
+    return this.write(() => {
+      const rows = this.db
+        .prepare(
+          `UPDATE chat_messages SET state = 'failed', error = ?, device_id = NULL, updated_at = ?
+            WHERE role = 'assistant' AND state = 'running'
+              AND (? IS NULL OR device_id = ?) AND (? IS NULL OR started_at < ?)
+            RETURNING *`,
+        )
+        .all(reason, this.now(), filter.deviceId ?? null, filter.deviceId ?? null, filter.startedBefore ?? null, filter.startedBefore ?? null) as unknown as ChatMessageRow[];
+      for (const row of rows) {
+        const partial = this.streaming.get(row.id);
+        if (partial) {
+          this.db.prepare('UPDATE chat_messages SET text = ? WHERE id = ?').run(partial, row.id);
+          row.text = partial;
+        }
+        this.emitMessage(row, 'relay');
+      }
+      return rows.length;
+    });
+  }
+
+  private addTurn(chat: ChatRow, text: string, actor: string): void {
+    const now = this.now();
+    const { next } = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM chat_messages WHERE chat_id = ?').get(chat.id) as { next: number };
+    const insert = this.db.prepare(
+      'INSERT INTO chat_messages (id, chat_id, seq, role, text, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
+    );
+    const user = insert.get(ulid(now), chat.id, next, 'user', text, 'done', now, now) as unknown as ChatMessageRow;
+    const reply = insert.get(ulid(now), chat.id, next + 1, 'assistant', '', 'queued', now, now) as unknown as ChatMessageRow;
+    this.emitMessage(user, actor);
+    this.emitMessage(reply, actor);
+    this.touchChat(chat.id, actor);
+  }
+
+  private touchChat(chatId: string, actor: string): void {
+    const row = this.db.prepare('UPDATE chats SET updated_at = ? WHERE id = ? RETURNING *').get(this.now(), chatId) as unknown as ChatRow;
+    this.emitChat(row, actor);
+  }
+
+  private openTurn(chatId: string): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM chat_messages WHERE chat_id = ? AND role = 'assistant' AND state IN ('queued','running')").get(chatId),
+    );
+  }
+
+  private requireChat(chatId: string): ChatRow {
+    const row = this.db.prepare('SELECT * FROM chats WHERE id = ? AND deleted_at IS NULL').get(chatId) as ChatRow | undefined;
+    if (!row) throw new StoreError('not_found', `no chat ${chatId}`);
+    return row;
+  }
+
+  private chatView(row: ChatRow): ChatView {
+    return {
+      id: row.id,
+      deviceId: row.device_id,
+      agent: row.agent,
+      model: row.model,
+      title: row.title,
+      busy: this.openTurn(row.id),
+      deleted: row.deleted_at !== null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private chatDetail(chatId: string): ChatDetail {
+    const row = this.db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId) as unknown as ChatRow;
+    const messages = this.db.prepare('SELECT * FROM chat_messages WHERE chat_id = ? ORDER BY seq').all(chatId) as unknown as ChatMessageRow[];
+    return { ...this.chatView(row), messages: messages.map((m) => this.withStreamed(chatMessageView(m))) };
+  }
+
+  private emitChat(row: ChatRow, actor: string): void {
+    this.emit('chat.upsert', actor, null, null, { chat: this.chatView(row) });
+  }
+
+  private emitMessage(row: ChatMessageRow, actor: string): void {
+    if (row.state !== 'running') this.streaming.delete(row.id);
+    this.emit('chat.message.upsert', actor, null, null, { message: this.withStreamed(chatMessageView(row)) });
+  }
+
+  private withStreamed(view: ChatMessageView): ChatMessageView {
+    const text = view.state === 'running' ? this.streaming.get(view.id) : undefined;
+    return text === undefined ? view : { ...view, text };
+  }
+
+  // -------------------------------------------------------------------------
   // Internals
   // -------------------------------------------------------------------------
 
@@ -861,6 +1134,55 @@ export function mergeCommand(projectPath: string, branch: string): string {
   const quote = (value: string) => (/^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
   const folder = projectPath.startsWith('~/') ? `~/${quote(projectPath.slice(2))}` : quote(projectPath);
   return `cd ${folder} && git merge --no-ff --no-edit ${branch} && git branch -d ${branch}`;
+}
+
+interface ChatRow {
+  id: string;
+  device_id: string | null;
+  agent: string;
+  model: string | null;
+  title: string;
+  resume_id: string | null;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+interface ChatMessageRow {
+  id: string;
+  chat_id: string;
+  seq: number;
+  role: 'user' | 'assistant';
+  text: string;
+  state: ChatMessageState;
+  error: string | null;
+  device_id: string | null;
+  started_at: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cost_usd: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function chatMessageView(row: ChatMessageRow): ChatMessageView {
+  return {
+    id: row.id,
+    chatId: row.chat_id,
+    seq: row.seq,
+    role: row.role,
+    text: row.text,
+    state: row.state,
+    error: row.error,
+    usage: row.input_tokens === null ? null : { inputTokens: row.input_tokens, outputTokens: row.output_tokens ?? 0, costUsd: row.cost_usd ?? 0 },
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function soleActiveDevice(db: Db): string | undefined {
+  const rows = db.prepare('SELECT id FROM devices WHERE revoked_at IS NULL LIMIT 2').all() as Array<{ id: string }>;
+  return rows.length === 1 ? rows[0]!.id : undefined;
 }
 
 function toEvent(seq: number, type: string, actor: string, at: number, payload: Record<string, unknown> | object): RelayEventV2 {

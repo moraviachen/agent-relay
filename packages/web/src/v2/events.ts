@@ -33,7 +33,8 @@ export function followEvents(
       handlers.onOpen();
       await readSse(response.body, (data) => {
         const event = JSON.parse(data) as RelayEventV2;
-        lastSeq = event.seq;
+        // Progress is live only and never moves the resume point.
+        if (event.type !== 'chat.message.progress') lastSeq = event.seq;
         handlers.onEvent(event);
       });
       throw new Error('stream ended');

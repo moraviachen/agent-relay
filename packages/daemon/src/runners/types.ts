@@ -1,4 +1,4 @@
-import type { AssignedStep, UsageReport } from '@relay/protocol/v2';
+import type { AssignedStep, ChatTurn, UsageReport } from '@relay/protocol/v2';
 import type { ToolRequest } from '../converse.js';
 
 /** What the daemon offers a running step. */
@@ -16,4 +16,19 @@ export interface StepRunner {
   run(step: AssignedStep, signal: AbortSignal, context?: StepContext): Promise<unknown>;
   /** Tokens the attempt used, reported with its result (read once). */
   takeUsage?(step: AssignedStep): UsageReport | undefined;
+}
+
+export interface ChatReply {
+  text: string;
+  /** To continue the same conversation next turn. */
+  resumeId?: string;
+  usage?: UsageReport;
+}
+
+/**
+ * Writes one chat reply: no project, no tools. Calls `onText` with the reply
+ * so far as it's written. Must stop promptly when `signal` aborts.
+ */
+export interface ChatRunner {
+  reply(turn: ChatTurn, signal: AbortSignal, onText: (textSoFar: string) => void): Promise<ChatReply>;
 }

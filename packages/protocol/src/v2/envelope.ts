@@ -4,8 +4,10 @@
 import { z } from 'zod';
 
 /** Bumped when the relay and a daemon can no longer talk to each other. */
-/** 2 adds `capabilities` and per-step agent choices. The relay still accepts 1. */
-export const DAEMON_PROTOCOL_VERSION = 2;
+/** 2 adds `capabilities` and per-step agent choices; 3 adds chats. The relay still accepts 1. */
+export const DAEMON_PROTOCOL_VERSION = 3;
+/** The first protocol version whose daemons can answer chats. */
+export const CHATS_SINCE_PROTOCOL = 3;
 export const MIN_DAEMON_PROTOCOL_VERSION = 1;
 
 /** ULID: 26 Crockford base32 characters, sortable by creation time. */

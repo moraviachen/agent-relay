@@ -21,3 +21,4 @@ scripts/.private-terms
 .vscode/
 .idea/
 *.log
+*.tsbuildinfo

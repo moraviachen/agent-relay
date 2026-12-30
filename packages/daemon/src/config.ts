@@ -175,6 +175,24 @@ const IMPLEMENTER_REMOVES = ['Bash', 'BashOutput', 'KillShell', 'WebFetch', 'Web
  * reviewing get no edit tools; implementing gets file tools only. (The policy
  * in policy.ts still checks every tool request on top of this.)
  */
+/**
+ * A chat agent: no tools of any kind. Built-in tools are removed (--tools "" and
+ * a "*" deny rule), MCP servers from your settings aren't loaded, and it asks
+ * before anything (which the chat runner always refuses).
+ */
+export function forChat(profile: AgentProfile): AgentProfile {
+  return {
+    ...profile,
+    permissionMode: 'default',
+    disallowedTools: ['*'],
+    extraArgs: [...(profile.extraArgs ?? []), '--tools', '', '--strict-mcp-config'],
+  };
+}
+
+export function defaultChatRoot(home: string): string {
+  return join(home, 'chats');
+}
+
 export function forRole(role: Role, profile: AgentProfile): AgentProfile {
   if (role === 'implementer') {
     return { ...profile, disallowedTools: [...new Set([...(profile.disallowedTools ?? []), ...IMPLEMENTER_REMOVES])] };

@@ -16,6 +16,8 @@ import {
   ServerMessage,
   ulid,
   type AssignedStep,
+  type ChatResult,
+  type ChatTurn,
   type DaemonMessage,
   type RunningStep,
   type StepResult,
@@ -23,13 +25,17 @@ import {
 import WebSocket from 'ws';
 import { RateLimitedError, type ToolRequest } from './converse.js';
 import { signMessage } from './keys.js';
-import type { StepContext, StepRunner } from './runners/types.js';
+import type { ChatRunner, StepContext, StepRunner } from './runners/types.js';
 
 export interface DaemonOptions {
   relayUrl: string;
   deviceId: string;
   privateKey: string;
   runner: StepRunner;
+  /** Writes chat replies. Without one, chats sent to this machine fail with a note. */
+  chat?: ChatRunner;
+  /** Shortest gap between progress updates while a chat reply is written. Default 300 ms. */
+  chatProgressMs?: number;
   /** Steps run at once. */
   slots?: number;
   minBackoffMs?: number;
@@ -43,7 +49,9 @@ export interface DaemonOptions {
   log?: (message: string) => void;
 }
 
-type Report = Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' | 'capabilities' }>;
+type Report = Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' | 'capabilities' | 'chat_result' }>;
+type StepReport = Extract<Report, { type: 'step_started' | 'step_result' | 'approval_request' }>;
+const isStepReport = (report: Report): report is StepReport => report.type !== 'capabilities' && report.type !== 'chat_result';
 
 /** How long the daemon waits for your answer itself (the relay denies at 30 minutes). */
 const ASK_TIMEOUT_MS = 31 * 60_000;
@@ -69,6 +77,8 @@ export class Daemon extends EventEmitter {
   private readonly running = new Map<string, { attempt: number; controller: AbortController }>();
   /** `stepId:attempt` already taken, so a repeated assignment is ignored. */
   private readonly taken = new Set<string>();
+  /** Chat replies being written, by turn id. */
+  private readonly chats = new Map<string, AbortController>();
   /** Tool requests waiting for your answer, by request id. */
   private readonly asking = new Map<string, (answer: { allow: boolean; message?: string }) => void>();
 
@@ -93,6 +103,7 @@ export class Daemon extends EventEmitter {
     clearInterval(this.capabilitiesTimer);
     this.socket?.close(1000, 'daemon stopping');
     for (const { controller } of this.running.values()) controller.abort();
+    this.dropChats();
   }
 
   /** Tests: like a crash. The socket dies, nothing is reported, nothing reconnects. */
@@ -123,6 +134,9 @@ export class Daemon extends EventEmitter {
     if (socket !== this.socket) return;
     this.ready = false;
     clearInterval(this.heartbeatTimer);
+    // The relay fails a chat reply when the connection drops (you can send it
+    // again), so stop writing it rather than finish something nobody will see.
+    this.dropChats();
     this.emit('disconnected', code, reason);
     if (this.stopped) return;
     if (FATAL.has(code)) {
@@ -185,9 +199,71 @@ export class Daemon extends EventEmitter {
         resolve?.({ allow: message.payload.decision === 'allow', message: message.payload.message });
         return;
       }
+      case 'chat_turn':
+        return this.chatTurn(message.payload);
+      case 'cancel_chat_turn':
+        return this.dropChat(message.payload.turnId);
       case 'ack':
         return this.acknowledged(message.payload);
     }
+  }
+
+  // --- Chats ----------------------------------------------------------------------
+
+  private chatTurn(turn: ChatTurn): void {
+    if (this.chats.has(turn.turnId)) return;
+    const controller = new AbortController();
+    this.chats.set(turn.turnId, controller);
+    this.emit('chat', turn);
+    const gap = this.options.chatProgressMs ?? 300;
+    let lastSent = 0;
+    let latest: string | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const flush = () => {
+      timer = undefined;
+      if (latest === undefined || controller.signal.aborted || !this.ready || !this.socket) return;
+      lastSent = Date.now();
+      this.sendNow(this.socket, 'chat_progress', { turnId: turn.turnId, text: latest.slice(0, 200_000) });
+      latest = undefined;
+    };
+    const onText = (text: string) => {
+      latest = text;
+      if (timer) return;
+      timer = setTimeout(flush, Math.max(0, gap - (Date.now() - lastSent)));
+    };
+    const done = (payload: ChatResult) => {
+      clearTimeout(timer);
+      if (this.chats.get(turn.turnId) !== controller) return;
+      this.chats.delete(turn.turnId);
+      if (!controller.signal.aborted) this.report('chat_result', payload);
+      this.emit('chatFinished', turn, payload);
+    };
+    if (!this.options.chat) {
+      return done({ turnId: turn.turnId, outcome: 'failed', error: "This machine's daemon can't chat. Restart it with npm run daemon -- run." });
+    }
+    this.options.chat.reply(turn, controller.signal, onText).then(
+      (reply) =>
+        done({
+          turnId: turn.turnId,
+          outcome: 'succeeded',
+          text: reply.text.slice(0, 200_000),
+          ...(reply.resumeId ? { resumeId: reply.resumeId.slice(0, 200) } : {}),
+          ...(reply.usage ? { usage: reply.usage } : {}),
+        }),
+      (error: unknown) =>
+        done({ turnId: turn.turnId, outcome: 'failed', error: ((error instanceof Error ? error.message : String(error)) || 'the reply failed').slice(0, 4000) }),
+    );
+  }
+
+  private dropChat(turnId: string): void {
+    this.chats.get(turnId)?.abort();
+    this.chats.delete(turnId);
+    for (const [id, report] of this.outbox) if (report.type === 'chat_result' && report.payload.turnId === turnId) this.outbox.delete(id);
+  }
+
+  private dropChats(): void {
+    for (const turnId of [...this.chats.keys()]) this.dropChat(turnId);
+    for (const [id, report] of this.outbox) if (report.type === 'chat_result') this.outbox.delete(id);
   }
 
   // --- Work -------------------------------------------------------------------------
@@ -259,7 +335,7 @@ export class Daemon extends EventEmitter {
       this.running.delete(stepId);
     }
     for (const [id, report] of this.outbox) {
-      if (report.type !== 'capabilities' && report.payload.stepId === stepId && report.payload.attempt === attempt) this.outbox.delete(id);
+      if (isStepReport(report) && report.payload.stepId === stepId && report.payload.attempt === attempt) this.outbox.delete(id);
     }
     this.log(`dropped step ${stepId} (attempt ${attempt}): ${reason}`);
     this.emit('cancelled', stepId, attempt, reason);
@@ -270,6 +346,7 @@ export class Daemon extends EventEmitter {
     this.outbox.delete(of);
     if (ok || !report) return;
     if (report.type === 'capabilities') return this.log(`relay refused this machine's agent list: ${error ?? code}`);
+    if (report.type === 'chat_result') return this.log(`relay refused a chat reply: ${error ?? code}`);
     this.log(`relay refused ${report.type} for step ${report.payload.stepId}: ${error ?? code}`);
     if (code === 'stale_attempt') this.cancelled({ ...report.payload, reason: error ?? 'stale attempt' });
   }
@@ -279,7 +356,7 @@ export class Daemon extends EventEmitter {
     const steps = new Map<string, RunningStep>();
     for (const [stepId, { attempt }] of this.running) steps.set(`${stepId}:${attempt}`, { stepId, attempt });
     for (const report of this.outbox.values()) {
-      if (report.type === 'capabilities') continue;
+      if (!isStepReport(report)) continue;
       const { stepId, attempt } = report.payload;
       steps.set(`${stepId}:${attempt}`, { stepId, attempt });
     }

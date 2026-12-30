@@ -1,5 +1,5 @@
-import type { AssignedStep } from '@relay/protocol/v2';
-import type { StepRunner } from './types.js';
+import type { AssignedStep, ChatTurn } from '@relay/protocol/v2';
+import type { ChatReply, ChatRunner, StepRunner } from './types.js';
 
 /** The output a well-behaved agent would give, without running one. */
 export function fakeOutput(step: AssignedStep): unknown {
@@ -27,6 +27,30 @@ export class FakeRunner implements StepRunner {
       const timer = setTimeout(() => resolve(fakeOutput(step)), this.delayMs);
       signal.addEventListener('abort', () => {
         clearTimeout(timer);
+        reject(new Error('aborted'));
+      });
+    });
+  }
+}
+
+/** Chats without an agent: echoes your message back a word at a time. */
+export class FakeChatRunner implements ChatRunner {
+  constructor(private readonly wordMs = 40) {}
+
+  reply(turn: ChatTurn, signal: AbortSignal, onText: (textSoFar: string) => void): Promise<ChatReply> {
+    const words = `You said: ${turn.prompt}`.split(/(\s+)/);
+    return new Promise((resolve, reject) => {
+      let i = 0;
+      const timer = setInterval(() => {
+        i += 2;
+        const text = words.slice(0, i).join('');
+        if (i >= words.length) {
+          clearInterval(timer);
+          resolve({ text, resumeId: turn.resumeId ?? `fake-${turn.chatId}` });
+        } else onText(text);
+      }, this.wordMs);
+      signal.addEventListener('abort', () => {
+        clearInterval(timer);
         reject(new Error('aborted'));
       });
     });

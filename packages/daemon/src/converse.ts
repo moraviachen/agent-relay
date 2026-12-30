@@ -9,6 +9,8 @@ import type { ToolPolicy } from './policy.js';
 export interface Conversation {
   /** Every assistant message, in order, joined. */
   text: string;
+  /** The agent's id for this conversation, to continue it later. */
+  resumeId?: string;
   inputTokens: number;
   outputTokens: number;
   costUsd: number;
@@ -51,6 +53,10 @@ export interface ConverseOptions {
   onTranscript?: (transcript: TranscriptEntry[]) => void;
   /** Asks you (on your phone) about a request the policy leaves open. */
   ask?: (request: ToolRequest) => Promise<{ allow: boolean; message?: string }>;
+  /** Continue this earlier conversation (from `Conversation.resumeId`). */
+  resumeId?: string;
+  /** Called as the reply is written, with all of it so far. */
+  onText?: (textSoFar: string) => void;
 }
 
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
@@ -62,7 +68,9 @@ export async function converse(profile: AgentProfile, options: ConverseOptions):
   if (options.signal.aborted) throw new Error('aborted');
 
   return new Promise<Conversation>((resolve, reject) => {
+    /** Each assistant message by id, in order: complete, or as far as it has streamed. */
     const messages = new Map<string, string>();
+    const soFar = () => [...messages.values()].filter(Boolean).join('\n\n');
     const result: Conversation = { text: '', inputTokens: 0, outputTokens: 0, costUsd: 0, decisions: [], transcript: [] };
     const note = (entry: DistributiveOmit<TranscriptEntry, 'at'>) => result.transcript.push({ at: Date.now(), ...entry } as TranscriptEntry);
     note({ type: 'prompt', profile: profile.id, model: profile.model, text: options.prompt });
@@ -78,17 +86,26 @@ export async function converse(profile: AgentProfile, options: ConverseOptions):
       options.signal.removeEventListener('abort', onAbort);
       void agent.stop().catch(() => {});
       if (error) reject(error);
-      else resolve({ ...result, text: [...messages.values()].join('\n\n') });
+      else resolve({ ...result, text: soFar() });
     };
     const onAbort = () => settle(new Error('aborted'));
     const timer = setTimeout(() => settle(new Error(`timed out after ${Math.round(options.timeoutMs / 60_000)} min`)), options.timeoutMs);
     options.signal.addEventListener('abort', onAbort);
 
-    const agent = backend.start({ workdir: options.cwd }, (event) => {
+    const agent = backend.start({ workdir: options.cwd, ...(options.resumeId ? { resumeId: options.resumeId } : {}) }, (event) => {
       switch (event.type) {
+        case 'ready':
+          if (event.resumeId) result.resumeId = event.resumeId;
+          return;
+        case 'text.delta':
+          if (!options.onText) return;
+          messages.set(event.messageId, (messages.get(event.messageId) ?? '') + event.text);
+          options.onText(soFar());
+          return;
         case 'text.done':
           messages.set(event.messageId, event.text);
           note({ type: 'text', text: event.text });
+          options.onText?.(soFar());
           return;
         case 'tool.started':
           note({ type: 'tool', tool: event.toolName, input: event.input });

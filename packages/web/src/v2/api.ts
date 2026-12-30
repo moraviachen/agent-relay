@@ -4,7 +4,10 @@
  * token instead (kept in this browser only).
  */
 import type {
+  AgentChoice,
   ApprovalView,
+  ChatDetail,
+  ChatView,
   ConnectRequestView,
   DeviceView,
   JobDetail,
@@ -81,6 +84,13 @@ export class V2Client {
   job = (id: string) => this.json<JobDetail>(`/api/jobs/${id}`);
   projects = () => this.json<ProjectView[]>('/api/projects');
   devices = () => this.json<DeviceView[]>('/api/devices');
+  chats = () => this.json<ChatView[]>('/api/chats');
+  chat = (id: string) => this.json<ChatDetail>(`/api/chats/${id}`);
+  createChat = (deviceId: string | undefined, agent: AgentChoice, text: string) =>
+    this.post<ChatDetail>('/api/chats', { agent, text, ...(deviceId ? { deviceId } : {}) });
+  sendChat = (id: string, text: string) => this.post<ChatDetail>(`/api/chats/${id}/messages`, { text });
+  retryChat = (id: string, turnId: string) => this.post<ChatDetail>(`/api/chats/${id}/messages/${turnId}/retry`);
+  deleteChat = (id: string) => this.send<void>('DELETE', `/api/chats/${id}`);
 
   createProject = (name: string, path: string, deviceId?: string) =>
     this.post<ProjectView>('/api/projects', { name, path, ...(deviceId ? { deviceId } : {}) });

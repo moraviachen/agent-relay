@@ -8,11 +8,15 @@
  * - Applies daemon messages at most once (RelayStore.handleOnce) and acks them.
  * - Every tick, expires leases that ran out, which retries or fails the step.
  *
+ * - Hands chat turns (protocol 3) to the chat's machine, one at a time, and
+ *   streams the reply into the chat as the machine writes it.
+ *
  * Nothing here is the source of truth: if the hub forgets a connection or a
  * message is lost, leases run out and the work is handed out again.
  */
 import { randomBytes } from 'node:crypto';
 import {
+  CHATS_SINCE_PROTOCOL,
   CLOSE,
   DAEMON_PROTOCOL_VERSION,
   MIN_DAEMON_PROTOCOL_VERSION,
@@ -42,6 +46,8 @@ export interface HubOptions {
   inboxRetentionMs: number;
   /** A tool request nobody answers is denied after this long. */
   approvalTimeoutMs: number;
+  /** A chat reply still unfinished after this long fails (you can send it again). */
+  chatTurnTimeoutMs: number;
 }
 
 export const DEFAULT_HUB_OPTIONS: HubOptions = {
@@ -51,7 +57,10 @@ export const DEFAULT_HUB_OPTIONS: HubOptions = {
   helloTimeoutMs: 10_000,
   inboxRetentionMs: 7 * 24 * 3_600_000,
   approvalTimeoutMs: 30 * 60_000,
+  chatTurnTimeoutMs: 15 * 60_000,
 };
+
+export const CHAT_DISCONNECTED = 'The machine disconnected before it finished answering. Send it again.';
 
 interface Logger {
   info(message: string): void;
@@ -83,6 +92,7 @@ export class DaemonHub {
     this.unsubscribe = this.store.subscribe((event) => {
       if (event.type === 'step.upsert' && event.step.state === 'queued') this.scheduleDispatch();
       if (event.type === 'approval.upsert' && event.approval.decision) this.forwardDecision(event.approval);
+      if (event.type === 'chat.message.upsert' && event.message.state === 'queued') this.scheduleDispatch();
     });
     this.timer = setInterval(() => this.tick(), this.options.tickMs);
     this.timer.unref();
@@ -108,6 +118,11 @@ export class DaemonHub {
     this.live.get(deviceId)?.close(code, reason);
   }
 
+  /** Tells machines to stop writing these chat replies (the chat was deleted). */
+  cancelChatTurns(turns: Array<{ turnId: string; deviceId: string }>, reason: string): void {
+    for (const { turnId, deviceId } of turns) this.live.get(deviceId)?.send({ type: 'cancel_chat_turn', payload: { turnId, reason } });
+  }
+
   /** Expires leases, drops silent connections, and hands out work. Runs every tickMs. */
   tick(): void {
     try {
@@ -120,6 +135,11 @@ export class DaemonHub {
       this.store.pruneInbox(this.options.inboxRetentionMs);
       const unanswered = this.store.expireApprovals(this.options.approvalTimeoutMs);
       if (unanswered) this.log.info(`${unanswered} tool request(s) denied: nobody answered`);
+      const slow = this.store.failChatTurns(
+        { startedBefore: Date.now() - this.options.chatTurnTimeoutMs },
+        `No answer after ${Math.round(this.options.chatTurnTimeoutMs / 60_000)} minutes. Send it again.`,
+      );
+      if (slow) this.log.info(`${slow} chat repl(ies) timed out`);
       this.dispatchAll();
     } catch (error) {
       this.log.error(error);
@@ -151,7 +171,9 @@ export class DaemonHub {
     const previous = this.live.get(deviceId);
     if (previous && previous !== connection) previous.close(CLOSE.replaced, 'the same device connected again');
 
-    connection.authenticate(deviceId, slots);
+    connection.authenticate(deviceId, slots, protocol);
+    // A reply the machine was writing over an earlier connection is lost with it.
+    this.store.failChatTurns({ deviceId }, CHAT_DISCONNECTED);
     this.live.set(deviceId, connection);
     this.devices.touch(deviceId);
     connection.send({ type: 'welcome', payload: { deviceId, heartbeatMs: this.options.heartbeatMs, leaseMs: this.options.leaseMs } });
@@ -181,12 +203,13 @@ export class DaemonHub {
   /** @internal */
   handle(
     connection: DaemonConnection,
-    message: Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' | 'capabilities' }>,
+    message: Extract<DaemonMessage, { type: 'step_started' | 'step_result' | 'approval_request' | 'capabilities' | 'chat_result' }>,
   ): void {
     const deviceId = connection.deviceId!;
     const actor = `device:${deviceId}`;
     const outcome = this.store.handleOnce(deviceId, message.id, () => {
       if (message.type === 'capabilities') return void this.devices.setCapabilities(deviceId, message.payload);
+      if (message.type === 'chat_result') return void this.store.finishChatTurn(deviceId, message.payload);
       if (message.type === 'approval_request') return void this.store.requestApproval(message.payload, actor);
       const { stepId, attempt } = message.payload;
       if (message.type === 'step_started') return void this.store.startStep(stepId, attempt, actor);
@@ -198,7 +221,12 @@ export class DaemonHub {
       type: 'ack',
       payload: outcome.ok ? { of: message.id, ok: true } : { of: message.id, ok: false, code: outcome.code, error: outcome.error },
     });
-    if (message.type === 'step_result') this.scheduleDispatch();
+    if (message.type === 'step_result' || message.type === 'chat_result') this.scheduleDispatch();
+  }
+
+  /** @internal The reply so far: not acknowledged, and a late or stray one is ignored. */
+  chatProgress(connection: DaemonConnection, payload: { turnId: string; text: string }): void {
+    this.store.chatProgress(connection.deviceId!, payload.turnId, payload.text);
   }
 
   /** @internal */
@@ -206,6 +234,11 @@ export class DaemonHub {
     if (connection.deviceId && this.live.get(connection.deviceId) === connection) {
       this.live.delete(connection.deviceId);
       this.log.info(`daemon ${connection.deviceId} disconnected`);
+      try {
+        this.store.failChatTurns({ deviceId: connection.deviceId }, CHAT_DISCONNECTED);
+      } catch (error) {
+        this.log.error(error);
+      }
     }
   }
 
@@ -263,6 +296,11 @@ export class DaemonHub {
 
   private dispatch(connection: DaemonConnection): void {
     if (!connection.ready) return;
+    // Chats don't use step slots: a reply is short, and only one runs per machine.
+    if (connection.protocol >= CHATS_SINCE_PROTOCOL) {
+      const turn = this.store.claimChatTurn(connection.deviceId!);
+      if (turn) connection.send({ type: 'chat_turn', payload: turn });
+    }
     let open = this.store.openStepsFor(connection.deviceId!).length;
     while (open < connection.slots) {
       const step = this.store.claimStep(connection.deviceId!, this.options.leaseMs);
@@ -299,6 +337,7 @@ class DaemonConnection {
   readonly nonce = randomBytes(24).toString('base64url');
   deviceId: string | undefined;
   slots = 1;
+  protocol = 1;
   ready = false;
   lastSeen = Date.now();
   private readonly helloTimer: NodeJS.Timeout;
@@ -319,10 +358,11 @@ class DaemonConnection {
     this.send({ type: 'challenge', payload: { nonce: this.nonce } });
   }
 
-  authenticate(deviceId: string, slots: number): void {
+  authenticate(deviceId: string, slots: number, protocol: number): void {
     clearTimeout(this.helloTimer);
     this.deviceId = deviceId;
     this.slots = slots;
+    this.protocol = protocol;
     this.ready = true;
   }
 
@@ -366,7 +406,10 @@ class DaemonConnection {
         case 'step_result':
         case 'approval_request':
         case 'capabilities':
+        case 'chat_result':
           return this.hub.handle(this, message);
+        case 'chat_progress':
+          return this.hub.chatProgress(this, message.payload);
       }
     } catch (error) {
       this.hub.reportError(error);

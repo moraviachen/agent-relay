@@ -10,6 +10,8 @@ interface Store {
   /** Fetches one job with its steps and approvals. */
   loadJob: (id: string) => Promise<void>;
   loadProjects: () => Promise<void>;
+  /** Fetches one chat with its messages. */
+  loadChat: (id: string) => Promise<void>;
 }
 
 const StoreContext = createContext<Store | undefined>(undefined);
@@ -20,14 +22,18 @@ export function V2Provider({ children, onUnauthorized }: { children: ReactNode; 
 
   const loadJob = useCallback(async (id: string) => dispatch({ type: 'detail', detail: await client.job(id) }), [client]);
   const loadProjects = useCallback(async () => dispatch({ type: 'projects', projects: await client.projects() }), [client]);
+  const loadChat = useCallback(async (id: string) => dispatch({ type: 'chat', chat: await client.chat(id) }), [client]);
 
   // Snapshots: right away, and again on every (re)connect of the live stream.
   const loadAll = useCallback(() => {
     void client.jobs().then((jobs) => dispatch({ type: 'jobs', jobs }), () => undefined);
     void loadProjects().catch(() => undefined);
+    void client.chats().then((chats) => dispatch({ type: 'chats', chats }), () => undefined);
     const open = new URLSearchParams(location.search).get('job');
     if (open) void loadJob(open).catch(() => undefined);
-  }, [client, loadJob, loadProjects]);
+    const chat = new URLSearchParams(location.search).get('chat');
+    if (chat) void loadChat(chat).catch(() => undefined);
+  }, [client, loadJob, loadProjects, loadChat]);
 
   useEffect(loadAll, [loadAll]);
 
@@ -44,7 +50,10 @@ export function V2Provider({ children, onUnauthorized }: { children: ReactNode; 
     [client, loadAll, onUnauthorized],
   );
 
-  const value = useMemo(() => ({ state, client, dispatch, loadJob, loadProjects }), [state, client, loadJob, loadProjects]);
+  const value = useMemo(
+    () => ({ state, client, dispatch, loadJob, loadProjects, loadChat }),
+    [state, client, loadJob, loadProjects, loadChat],
+  );
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }
 
@@ -62,18 +71,23 @@ export type Route =
   | { name: 'devices' }
   | { name: 'device'; id: string }
   | { name: 'account' }
+  | { name: 'chats' }
+  | { name: 'chat'; id: string }
   | { name: 'connect'; code?: string };
 
 function readRoute(): Route {
   const params = new URLSearchParams(location.search);
   const job = params.get('job');
   if (job) return { name: 'job', id: job };
+  const chat = params.get('chat');
+  if (chat) return { name: 'chat', id: chat };
   const device = params.get('device');
   if (device) return { name: 'device', id: device };
   const connect = params.get('connect');
   if (connect !== null) return { name: 'connect', code: connect || undefined };
   if (params.get('view') === 'devices') return { name: 'devices' };
   if (params.get('view') === 'account') return { name: 'account' };
+  if (params.get('view') === 'chats') return { name: 'chats' };
   return { name: 'jobs' };
 }
 
@@ -94,6 +108,10 @@ export function useRoute(): [Route, (route: Route) => void] {
             ? `?device=${next.id}`
             : next.name === 'account'
               ? '?view=account'
+          : next.name === 'chats'
+            ? '?view=chats'
+          : next.name === 'chat'
+            ? `?chat=${next.id}`
           : next.name === 'connect'
             ? `?connect=${encodeURIComponent(next.code ?? '')}`
             : '/';

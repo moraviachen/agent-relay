@@ -166,5 +166,59 @@ export interface JobDetail extends JobView {
 export type RelayEventV2 =
   | { seq: number; type: 'job.upsert'; at: number; actor: string; job: JobView }
   | { seq: number; type: 'step.upsert'; at: number; actor: string; step: StepView }
-  | { seq: number; type: 'approval.upsert'; at: number; actor: string; approval: ApprovalView };
+  | { seq: number; type: 'approval.upsert'; at: number; actor: string; approval: ApprovalView }
+  | { seq: number; type: 'chat.upsert'; at: number; actor: string; chat: ChatView }
+  | { seq: number; type: 'chat.message.upsert'; at: number; actor: string; message: ChatMessageView }
+  /**
+   * The reply so far, while a machine writes it. Live only: never stored, has no
+   * seq of its own (it carries the latest one), and a reconnecting client just
+   * waits for the next one. `text` is the whole reply so far, not a delta.
+   */
+  | { seq: number; type: 'chat.message.progress'; at: number; actor: string; chatId: string; messageId: string; text: string };
+
+// --- Chats: a conversation with one agent on one machine, no project ---------------
+
+export const CreateChatBody = z.object({
+  /** The machine it runs on. Omitted: the only one you have. */
+  deviceId: Ulid.optional(),
+  agent: AgentChoice,
+  text: z.string().trim().min(1).max(50_000),
+});
+export type CreateChatBody = z.infer<typeof CreateChatBody>;
+
+export const SendChatBody = z.object({ text: z.string().trim().min(1).max(50_000) });
+
+export interface ChatView {
+  id: string;
+  deviceId: string | null;
+  agent: string;
+  model: string | null;
+  /** From the first message. */
+  title: string;
+  /** A reply is queued or being written. */
+  busy: boolean;
+  /** Deleted (only ever seen in the event that deletes it). */
+  deleted: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ChatMessageState = 'done' | 'queued' | 'running' | 'failed' | 'cancelled';
+
+export interface ChatMessageView {
+  id: string;
+  chatId: string;
+  seq: number;
+  role: 'user' | 'assistant';
+  text: string;
+  state: ChatMessageState;
+  error: string | null;
+  usage: StepUsage | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ChatDetail extends ChatView {
+  messages: ChatMessageView[];
+}
 
